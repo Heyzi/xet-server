@@ -53,12 +53,13 @@ var defaultHTTPClient = &http.Client{
 }
 
 type Store struct {
-	Endpoint string // e.g. "http://localhost:9000", no trailing slash
-	Bucket   string
-	Prefix   string // optional key prefix, e.g. "chunks/"
-	Signer   *sigv4.Signer
-	HTTP     *http.Client
-	Now      func() time.Time // overridable for tests; defaults to time.Now
+	Endpoint    string // e.g. "http://localhost:9000", no trailing slash
+	Bucket      string
+	Prefix      string // optional key prefix, e.g. "chunks/"
+	Signer      *sigv4.Signer
+	HTTP        *http.Client
+	Now         func() time.Time // overridable for tests; defaults to time.Now
+	VirtualHost bool             // use bucket.endpoint/key addressing (required by Cloud.ru OBS)
 }
 
 func New(endpoint, bucket, prefix, accessKey, secretKey, region string) *Store {
@@ -72,8 +73,18 @@ func New(endpoint, bucket, prefix, accessKey, secretKey, region string) *Store {
 	}
 }
 
+func (s *Store) bucketURL() string {
+	if s.VirtualHost {
+		if scheme, rest, ok := strings.Cut(s.Endpoint, "://"); ok {
+			return fmt.Sprintf("%s://%s.%s", scheme, s.Bucket, rest)
+		}
+		return fmt.Sprintf("%s.%s", s.Bucket, s.Endpoint)
+	}
+	return fmt.Sprintf("%s/%s", s.Endpoint, s.Bucket)
+}
+
 func (s *Store) objectURL(key string) string {
-	return fmt.Sprintf("%s/%s/%s%s", s.Endpoint, s.Bucket, s.Prefix, key)
+	return fmt.Sprintf("%s/%s%s", s.bucketURL(), s.Prefix, key)
 }
 
 func (s *Store) do(req *http.Request, payloadHash string) (*http.Response, error) {
@@ -203,7 +214,7 @@ func (s *Store) PresignGet(_ context.Context, key string, expirySeconds int) (st
 // EnsureBucket creates the bucket if it doesn't already exist. MinIO and S3
 // both accept an empty-body PUT to the bucket root for this.
 func (s *Store) EnsureBucket(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.Endpoint+"/"+s.Bucket, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.bucketURL(), nil)
 	if err != nil {
 		return err
 	}
@@ -256,7 +267,7 @@ func (s *Store) TotalBytes(ctx context.Context) (int64, error) {
 	var total int64
 	var continuationToken string
 	for {
-		listURL := fmt.Sprintf("%s/%s?list-type=2&prefix=%s", s.Endpoint, s.Bucket, url.QueryEscape(s.Prefix))
+		listURL := fmt.Sprintf("%s?list-type=2&prefix=%s", s.bucketURL(), url.QueryEscape(s.Prefix))
 		if continuationToken != "" {
 			listURL += "&continuation-token=" + url.QueryEscape(continuationToken)
 		}
