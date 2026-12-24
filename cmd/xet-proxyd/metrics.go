@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/guilt/xet-server/internal/casserver"
 	"github.com/guilt/xet-server/internal/proxycas"
 	"github.com/guilt/xet-server/internal/proxyhub"
 )
@@ -123,6 +124,7 @@ type metricsState struct {
 	casStats         func() proxycas.CacheStats
 	hubStats         func() proxyhub.CacheStats
 	hubDownloadStats func() proxyhub.DownloadStats
+	dedupDegradation func() casserver.DedupDegradation
 	catalogStats     func() catalogMetrics
 
 	upstreamMu  sync.RWMutex
@@ -427,6 +429,12 @@ func metricsHandler() http.HandlerFunc {
 		}
 		if proxyMetrics.hubDownloadStats != nil {
 			writeDownloadMetrics(b, proxyMetrics.hubDownloadStats())
+		}
+		if proxyMetrics.dedupDegradation != nil {
+			d := proxyMetrics.dedupDegradation()
+			fmt.Fprintf(b, "# HELP xet_proxy_dedup_degraded_total Dedup answers served with only the home xorb because related shards could not be read.\n# TYPE xet_proxy_dedup_degraded_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_dedup_degraded_total{reason=\"corrupt\"} %d\n", d.Corrupt)
+			fmt.Fprintf(b, "xet_proxy_dedup_degraded_total{reason=\"other\"} %d\n", d.Total-d.Corrupt)
 		}
 
 		// Upstream calls

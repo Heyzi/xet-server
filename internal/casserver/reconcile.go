@@ -42,6 +42,10 @@ func (s *Server) ReconcileXorbLengths(ctx context.Context) {
 		return
 	}
 
+	if s.meta != nil {
+		s.reconcileShared(ctx, enum)
+		return
+	}
 	actual := make(map[merklehash.Hash]int64)
 	if err := enum.Enumerate(ctx, func(key string, size int64, _ time.Time) error {
 		hash, err := merklehash.FromHex(key)
@@ -94,5 +98,44 @@ func (s *Server) ReconcileXorbLengths(ctx context.Context) {
 		s.markDirty()
 		slog.Warn("casserver: reconciled xorb metadata against storage",
 			"corrected_lengths", corrected, "missing_blobs", missing)
+	}
+}
+
+// Stream storage inventory in bounded batches. Never drop shared entries
+// based on a missing local blob or an incomplete directory walk.
+func (s *Server) reconcileShared(ctx context.Context, enum storage.Enumerator) {
+	const limit = 1024
+	hashes := make([]merklehash.Hash, 0, limit)
+	sizes := make([]int64, 0, limit)
+	var corrected int64
+	flush := func() error {
+		if len(hashes) == 0 {
+			return nil
+		}
+		n, err := s.meta.ReconcileLengths(ctx, hashes, sizes)
+		corrected += n
+		hashes, sizes = hashes[:0], sizes[:0]
+		return err
+	}
+	err := enum.Enumerate(ctx, func(key string, size int64, _ time.Time) error {
+		h, err := merklehash.FromHex(key)
+		if err != nil {
+			return nil
+		}
+		hashes = append(hashes, h)
+		sizes = append(sizes, size)
+		if len(hashes) == limit {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil {
+		err = flush()
+	}
+	if err != nil {
+		slog.Warn("reconcile shared xorb lengths", "error", err)
+	}
+	if corrected > 0 {
+		slog.Warn("corrected shared xorb lengths", "count", corrected)
 	}
 }

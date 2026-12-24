@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/guilt/xet-server/internal/merklehash"
+	"github.com/guilt/xet-server/internal/shardformat"
 	"github.com/guilt/xet-server/internal/storage"
 	"github.com/guilt/xet-server/internal/xorbformat"
 )
@@ -270,12 +271,21 @@ func (s *Server) RunRescanLoop(ctx context.Context, interval time.Duration) {
 // only if the xorb is not in the store either. The derived footer is
 // cached, so the full read happens once per xorb per process.
 func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xorbformat.FooterV1, rawLen int64, ok bool) {
-	s.xorbMu.RLock()
-	footer, ok = s.xorbFooters[hash]
-	rawLen = s.xorbRawLength[hash]
-	s.xorbMu.RUnlock()
-	if ok {
-		return footer, rawLen, true
+	if s.meta != nil {
+		f, sz, hasFooter, found, err := s.meta.GetXorbMeta(ctx, hash)
+		if err != nil {
+			slog.Warn("casserver: get xorb meta failed", "xorb", hash.Hex(), "error", err)
+		} else if found && hasFooter {
+			return f, sz, true
+		}
+	} else {
+		s.xorbMu.RLock()
+		footer, ok = s.xorbFooters[hash]
+		rawLen = s.xorbRawLength[hash]
+		s.xorbMu.RUnlock()
+		if ok {
+			return footer, rawLen, true
+		}
 	}
 
 	rc, err := s.xorbs.Get(ctx, hash.Hex())
@@ -332,12 +342,30 @@ func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xor
 		return xorbformat.FooterV1{}, 0, false
 	}
 
+	footer = compactFooter(footer)
+	if s.meta != nil {
+		if err := s.meta.PublishXorb(ctx, hash, footer, size, time.Now(), func() error {
+			present, err := s.xorbs.Has(ctx, hash.Hex())
+			if err != nil {
+				return err
+			}
+			if !present {
+				return storage.ErrNotFound
+			}
+			return nil
+		}); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				return xorbformat.FooterV1{}, 0, false
+			}
+			slog.Warn("casserver: persist derived xorb footer failed", "xorb", hash.Hex(), "error", err)
+		}
+		return footer, size, true
+	}
 	s.xorbMu.Lock()
 	if existing, raced := s.xorbFooters[hash]; raced {
 		footer = existing
 		size = s.xorbRawLength[hash]
 	} else {
-		footer = compactFooter(footer)
 		s.xorbFooters[hash] = footer
 		s.xorbRawLength[hash] = size
 		s.xorbLastAccess[hash] = time.Now()
@@ -351,9 +379,19 @@ func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xor
 // sync in progress). ErrUnknownFile if no shard describes the file.
 // An empty result means ReconstructFile can serve the whole file now.
 func (s *Server) MissingXorbs(ctx context.Context, fileHash merklehash.Hash) ([]merklehash.Hash, error) {
-	s.fileReconMu.RLock()
-	entries, ok := s.fileRecon[fileHash]
-	s.fileReconMu.RUnlock()
+	var entries []shardformat.FileDataSequenceEntry
+	var ok bool
+	if s.meta != nil {
+		var err error
+		entries, ok, err = s.meta.GetFileRecon(ctx, fileHash)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		s.fileReconMu.RLock()
+		entries, ok = s.fileRecon[fileHash]
+		s.fileReconMu.RUnlock()
+	}
 	if !ok {
 		return nil, ErrUnknownFile
 	}

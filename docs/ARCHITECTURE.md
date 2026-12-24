@@ -381,3 +381,83 @@ PROTOCOL.md).
   fallback. Writes (commit, preupload, repo/branch creation) are always
   relayed live with no fallback at all - only the real Hub can accept a
   real commit, so there is nothing to fall back to.
+
+## Shared PostgreSQL metadata
+
+Both servers accept `-postgres-dsn` and fall back to `DATABASE_URL`.
+All replicas using one database must share the same xorb storage.
+PostgreSQL mode bypasses local snapshots. It does not import existing snapshots.
+Startup checks lengths for observed blobs. A missing blob in a local scan
+cannot prove deletion across replicas, so its shared metadata remains.
+Operators must investigate missing blobs separately. Shared GC is disabled.
+
+Hub resolve reads the file and revision in one SQL statement.
+Path-only listings preserve known metadata. Replacing the content identifier
+clears stale hashes and permits a new size of zero.
+
+### Schema upgrades
+
+Startup applies pending migrations in one transaction under a transaction-scoped
+advisory lock. Version 2 checks file sizes and both xorb offset arrays.
+Version 3 handles the JSONB and binary layouts of version 1, including
+JSONB databases already marked as version 2. It converts the old hex
+SHA keys to bytes and reads JSON reconstructions in groups of 256.
+The Go codec preserves hash byte order and segment order. Each segment
+uses 48 bytes. Offset arrays use four bytes per chunk each.
+
+Back up the database and stop older writers before upgrading. Schedule
+a maintenance window for conversion, constraint validation and index builds.
+These operations can block readers and writers and generate substantial WAL.
+Start one upgraded replica first. Check the latest entry in
+`schema_migrations` before restarting the remaining replicas.
+A failed upgrade rolls back. Repair the reported invalid data before retrying.
+Older binaries require a pre-upgrade backup to roll back the format change.
+
+### Query behavior
+
+- The primary key of `cas_xorb_to_file` supports lookup by xorb. A second
+  index on `file_hash` supports replacement and cascading deletes.
+  Empty reconstructions clear prior links. Repeated keys in commits and
+  shard reconstructions use the last entry.
+- Hub commits and proxy listings write at most 2,048 paths per statement.
+  Each revision update locks the revision and commits all batches together
+  with the supplied commit ID. A failed batch rolls back the update.
+  The branch and the immutable SHA alias are separate revisions. The proxy
+  merges observed paths only. A listing does not remove omitted paths.
+- Concurrent requests for the same upstream listing share the fetch and
+  cache write within a proxy process. The proxy marks the result fresh
+  after publication. A failed cache write can still return live upstream
+  data. PostgreSQL fallback requires a previous successful fetch for
+  that credential and endpoint on the serving replica.
+- Only a fresh token response updates the upstream CAS route. Concurrent
+  route lookups share a database read. A database outage falls back to the
+  last route observed locally.
+- Shard indexing orders conflicting hash keys and retries transactions
+  aborted for deadlock or serialization failure up to twice. The external
+  shard upload runs once. Chunk deduplication joins references with
+  reconstructions and fetches each related shard body at most once.
+- The Hub path key uses C collation. A directory query selects its exact
+  name and the byte range from `name/` inclusive to `name0` exclusive.
+  Repo-info reads only the names.
+- Explorer aggregates in PostgreSQL. Cached file counts include each path.
+  Cached bytes count a hash once per revision. The root view still scans
+  the catalog. Proxy size lookups use the hash and size index and cache
+  up to 4,096 positive sizes per process.
+- Startup reconciles observed blobs in groups of 1,024. Eviction reads
+  1,024 candidates per page ordered by access time and hash. One replica
+  holds a PostgreSQL advisory lock across measurement and eviction.
+  Allow one additional database connection for the lock during a sweep.
+  All replicas should use the same storage budget and synchronized clocks.
+- Eviction rechecks the candidate's timestamp and size under a row lock.
+  Uploads lock the same row before publishing bytes. The database throttles
+  access updates to once per minute. Active readers refresh in batches
+  every 20 seconds. Eviction skips the last two minutes of activity, so
+  storage can temporarily exceed the budget.
+
+PostgreSQL cannot roll back filesystem or object-store operations. Storage
+errors roll back the metadata transaction. A crash or database disconnect
+between a successful storage operation and commit can still leave an
+orphan blob or a stale row. Verify storage after such failures. A prolonged
+database outage can also interrupt active-read refreshes.
+
+See [PostgreSQL validation](POSTGRES.md) for reproduction and measurement limits.

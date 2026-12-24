@@ -57,7 +57,11 @@ func (s *Server) handleUploadShard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.IngestShard(body); err != nil {
+	if err := s.ingestShard(r.Context(), body); err != nil {
+		if errors.Is(err, errShardStore) {
+			httpError(w, "shard storage unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		httpError(w, "malformed shard: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -82,6 +86,12 @@ func (s *Server) handleUploadShard(w http.ResponseWriter, r *http.Request) {
 // also reflect it immediately) can feed it shard bytes through the
 // identical parsing/indexing path handleUploadShard uses.
 func (s *Server) IngestShard(body []byte) error {
+	return s.ingestShard(context.Background(), body)
+}
+
+var errShardStore = errors.New("shard storage")
+
+func (s *Server) ingestShard(ctx context.Context, body []byte) error {
 	// Parse first so a malformed body is rejected before anything is
 	// written; then persist before indexing, so a crash between the two
 	// leaves a file the next startup's ScanShards re-indexes rather
@@ -94,9 +104,9 @@ func (s *Server) IngestShard(body []byte) error {
 	defer s.gcMu.RUnlock()
 	shardHash := merklehash.ComputeDataHash(body)
 	if err := s.persistShard(shardHash, body); err != nil {
-		return fmt.Errorf("persist shard: %w", err)
+		return fmt.Errorf("%w: persist shard: %w", errShardStore, err)
 	}
-	return s.indexParsedShard(shard, body, shardHash)
+	return s.indexParsedShardContext(ctx, shard, body, shardHash)
 }
 
 // indexShard merges an already-validated shard body (content hash
@@ -112,6 +122,18 @@ func (s *Server) indexShard(body []byte, shardHash merklehash.Hash) error {
 }
 
 func (s *Server) indexParsedShard(shard *shardformat.Shard, body []byte, shardHash merklehash.Hash) error {
+	return s.indexParsedShardContext(context.Background(), shard, body, shardHash)
+}
+func (s *Server) indexParsedShardContext(ctx context.Context, shard *shardformat.Shard, body []byte, shardHash merklehash.Hash) error {
+	now := time.Now()
+	if s.meta != nil {
+		chunkCount, err := s.meta.IndexShard(ctx, shardHash, body, shard.Files, shard.Xorbs, now)
+		if err != nil {
+			return fmt.Errorf("%w: index shard: %w", errShardStore, err)
+		}
+		slog.Debug("shard chunk-dedup index updated", "newChunkEntries", chunkCount, "shardHash", shardHash.Hex())
+		return nil
+	}
 	debugEnabled := slog.Default().Enabled(context.Background(), slog.LevelDebug)
 	type shaUpdate struct {
 		hex  string
@@ -150,7 +172,6 @@ func (s *Server) indexParsedShard(shard *shardformat.Shard, body []byte, shardHa
 		s.sha256Mu.Unlock()
 	}
 
-	now := time.Now()
 	if len(shard.Files) > 0 {
 		s.xorbMu.Lock()
 		for _, f := range shard.Files {

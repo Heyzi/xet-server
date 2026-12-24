@@ -30,6 +30,7 @@ import (
 	"github.com/guilt/xet-server/internal/hubserver"
 	"github.com/guilt/xet-server/internal/landingpage"
 	"github.com/guilt/xet-server/internal/logging"
+	"github.com/guilt/xet-server/internal/pgstore"
 	"github.com/guilt/xet-server/internal/ratelimit"
 	"github.com/guilt/xet-server/internal/routing"
 	"github.com/guilt/xet-server/internal/storage"
@@ -54,7 +55,8 @@ func main() {
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "if > 0, cap sustained xorb/shard uploads per source IP to this many requests/second (burst allowance via -rate-limit-burst)")
 	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst allowance for -rate-limit-rps - how many upload requests a source IP can make immediately before the per-second rate applies")
 	verifyDedup := flag.Bool("verify-dedup", false, "on every dedup hit, byte-compare the incoming upload against the stored blob instead of trusting the content hash alone (doubles I/O per dedup hit; off by default)")
-	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "how often to persist in-memory reconstruction/repo indices to -data as a durable checkpoint (0 disables periodic snapshotting; a final snapshot is still taken on graceful shutdown)")
+	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "how often to persist in-memory reconstruction/repo indices to -data as a durable checkpoint (0 disables periodic snapshotting; a final snapshot is still taken on graceful shutdown; ignored when Postgres is enabled)")
+	postgresDSN := flag.String("postgres-dsn", "", "PostgreSQL connection string for shared multi-replica metadata mode (falls back to $DATABASE_URL)")
 	tokenTTL := flag.Duration("token-ttl", time.Hour, "lifetime of the CAS access tokens the Hub shim mints for hf_xet, git-xet, and git-lfs download links; clients refresh through the xet-{read,write}-token routes when one nears expiry")
 	authToken := flag.String("auth-token", "None", "shared bearer token required on every request (CAS: read/write scope per endpoint; Hub: same). \"None\" (the default) disables auth enforcement entirely, matching this server's behavior prior to v0.8.0 - implement auth.Authenticator for anything beyond a single shared secret. Falls back to $XETD_AUTH_TOKEN, then $HF_TOKEN, if not passed; prefer an environment variable over this flag on any shared/multi-user machine, since flags are visible to other local users via `ps` and end up in shell history")
 	syncFolder := flag.Bool("sync-folder", false, "treat -data as a folder a sync tool (Dropbox, Syncthing, a NAS mount) shares with other xetd replicas: every authoritative file is write-once and content-named, no snapshot is written or read (the index is rebuilt from the shard files at startup), git-lfs locks are claim files with a deterministic election, and the shard directory is rescanned for other replicas' uploads; see docs/GIT_LFS.md")
@@ -108,25 +110,51 @@ func main() {
 		casSrv.SetFetchURLSigner(minter, *tokenTTL)
 	}
 
-	// Shard bodies are persisted as content-named files (a durable,
-	// append-only record the snapshot below is merely a cache of), and
-	// any shard the snapshot does not cover is re-indexed from them.
-	if err := casSrv.SetShardDir(filepath.Join(*dataDir, "shards")); err != nil {
-		log.Fatalf("init shard dir: %v", err)
+	resolvedPGDSN := *postgresDSN
+	if resolvedPGDSN == "" {
+		resolvedPGDSN = os.Getenv("DATABASE_URL")
 	}
+	if resolvedPGDSN != "" && *syncFolder {
+		log.Fatalf("-postgres-dsn/$DATABASE_URL cannot be combined with -sync-folder")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var (
+		pgDB       *pgstore.DB
+		pgHubStore *pgstore.HubStore
+	)
 	casSnapshotPath := filepath.Join(*dataDir, "casserver-snapshot.json")
-	if !*syncFolder {
-		if err := casSrv.LoadSnapshot(casSnapshotPath); err != nil {
-			log.Fatalf("load CAS snapshot: %v", err)
+	if resolvedPGDSN != "" {
+		pgDB, err = pgstore.Open(ctx, resolvedPGDSN)
+		if err != nil {
+			log.Fatalf("init postgres store: %v", err)
+		}
+		defer pgDB.Close()
+		casSrv.SetMetaStore(pgstore.NewCASStore(pgDB, nil))
+		pgHubStore = pgstore.NewHubStore(pgDB)
+		slog.Info("xetd running in postgres multi-replica mode (snapshots disabled)")
+	} else {
+		// Shard bodies are persisted as content-named files (a durable,
+		// append-only record the snapshot below is merely a cache of), and
+		// any shard the snapshot does not cover is re-indexed from them.
+		if err := casSrv.SetShardDir(filepath.Join(*dataDir, "shards")); err != nil {
+			log.Fatalf("init shard dir: %v", err)
+		}
+		if !*syncFolder {
+			if err := casSrv.LoadSnapshot(casSnapshotPath); err != nil {
+				log.Fatalf("load CAS snapshot: %v", err)
+			}
+		}
+		if added, err := casSrv.ScanShards(context.Background()); err != nil {
+			log.Fatalf("scan shard dir: %v", err)
+		} else if added > 0 {
+			slog.Info("indexed shards not covered by the snapshot", "added", added)
 		}
 	}
-	if added, err := casSrv.ScanShards(context.Background()); err != nil {
-		log.Fatalf("scan shard dir: %v", err)
-	} else if added > 0 {
-		slog.Info("indexed shards not covered by the snapshot", "added", added)
-	}
-	// The snapshot is only an index; correct any stale xorb lengths against
-	// the content-addressed blobs on disk before serving.
+	// The snapshot/DB index is only an index; correct any stale xorb lengths
+	// against the content-addressed blobs in storage before serving.
 	casSrv.ReconcileXorbLengths(context.Background())
 	if *syncFolder {
 		slog.Info("synced-folder mode: no snapshots; state is derived from the files in -data", "dataDir", *dataDir, "rescanInterval", *rescanInterval)
@@ -134,9 +162,6 @@ func main() {
 			log.Fatalf("-max-storage-bytes cannot be combined with -sync-folder: eviction deletes files other replicas still reference")
 		}
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if *maxStorageBytes > 0 {
 		evictionStore, ok := casXorbStore.(eviction.Store)
@@ -160,7 +185,9 @@ func main() {
 	// registry (if enabled) is added to every keep set below.
 	gcConfig := casserver.GCHandlerConfig{DefaultGrace: *gcGrace}
 	var casSnapMu sync.Mutex
-	if *syncFolder {
+	if pgDB != nil {
+		gcConfig.Disabled = "gc is not yet supported with -postgres-dsn/$DATABASE_URL (multi-replica Postgres mode)"
+	} else if *syncFolder {
 		gcConfig.Disabled = "this xetd serves a synced folder (-sync-folder), where other replicas may still reference what one replica deletes"
 	} else {
 		gcConfig.AfterCollect = func() error {
@@ -194,7 +221,7 @@ func main() {
 	})
 
 	var snapshotTargets []snapshotTarget
-	if !*syncFolder {
+	if !*syncFolder && pgDB == nil {
 		snapshotTargets = append(snapshotTargets, snapshotTarget{name: "casserver", path: casSnapshotPath, snapshotter: casSrv, mu: &casSnapMu})
 	}
 
@@ -221,7 +248,9 @@ func main() {
 		gcConfig.ExtraKeep = hubSrv.FileSHA256s
 
 		hubSnapshotPath := filepath.Join(*dataDir, "hubserver-snapshot.json")
-		if *syncFolder {
+		if pgHubStore != nil {
+			hubSrv.SetMetaStore(pgHubStore)
+		} else if *syncFolder {
 			// Locks become claim files in the folder; the Hub's own
 			// repo/revision registry (used by hf upload/download, not by
 			// git-lfs) stays in memory for this process only.

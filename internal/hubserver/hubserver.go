@@ -104,8 +104,13 @@ type Server struct {
 
 	// locks is where git-lfs file locks live (lockstore.go). Defaults to
 	// the in-memory, snapshotted store; SetLockDir switches to files in
-	// a directory for a synced-folder deployment.
+	// a directory for a synced-folder deployment; SetMetaStore switches
+	// to PostgreSQL.
 	locks lockStore
+
+	// meta, when non-nil (SetMetaStore), backs repos/revisions/files in
+	// PostgreSQL so multiple replicas share live state without snapshots.
+	meta MetaStore
 }
 
 type repoKey struct {
@@ -116,7 +121,10 @@ type repoKey struct {
 // fileRef is one committed file's identity: its path in the repo, plain
 // SHA-256 (as declared in the commit's lfsFile.oid), and the Xet/Merkle
 // file hash the CAS layer indexes it under (backfilled once known).
-type fileRef struct {
+type fileRef = FileRef
+
+// FileRef holds metadata for one path in a Hub listing.
+type FileRef struct {
 	Path      string
 	SHA256Hex string
 	XetHash   merklehash.Hash
@@ -151,6 +159,9 @@ type revisionState struct {
 	files      map[string]*fileRef // keyed by path in repo
 	commitOID  string
 	commitSeen bool
+	// generation increases each time the revision moves to another commit.
+	// It is process-local and is not persisted in snapshots.
+	generation int64
 }
 
 func New(casBaseURL string, cas casInfo) *Server {

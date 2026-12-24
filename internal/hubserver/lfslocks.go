@@ -16,12 +16,16 @@ package hubserver
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
 )
+
+// ErrLockNotFound reports a concurrent release after ownership lookup.
+var ErrLockNotFound = errors.New("lock not found")
 
 // lfsLock is the wire shape of one lock; it is also what the snapshot
 // persists, so the json tags double as the on-disk format.
@@ -231,6 +235,10 @@ func (s *Server) handleLFSUnlock(w http.ResponseWriter, r *http.Request, repo au
 		return
 	}
 	if err := s.locks.Remove(repo.ID, id); err != nil {
+		if errors.Is(err, ErrLockNotFound) {
+			lfsError(w, err.Error(), http.StatusNotFound)
+			return
+		}
 		lfsError(w, "release lock: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

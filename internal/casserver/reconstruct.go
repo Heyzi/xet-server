@@ -17,6 +17,7 @@ import (
 
 	"github.com/guilt/xet-server/internal/merklehash"
 	"github.com/guilt/xet-server/internal/reconwire"
+	"github.com/guilt/xet-server/internal/shardformat"
 	"github.com/guilt/xet-server/internal/storage"
 	"github.com/guilt/xet-server/internal/xorbformat"
 )
@@ -41,9 +42,19 @@ var ErrRangeNotSatisfiable = errors.New("casserver: range not satisfiable")
 // it and drop the connection, and the client's own SHA-256 check
 // (git-lfs verifies every download) catches the truncation.
 func (s *Server) ReconstructFile(ctx context.Context, fileHash merklehash.Hash, start, end int64, w io.Writer) error {
-	s.fileReconMu.RLock()
-	entries, ok := s.fileRecon[fileHash]
-	s.fileReconMu.RUnlock()
+	var entries []shardformat.FileDataSequenceEntry
+	var ok bool
+	if s.meta != nil {
+		var err error
+		entries, ok, err = s.meta.GetFileRecon(ctx, fileHash)
+		if err != nil {
+			return err
+		}
+	} else {
+		s.fileReconMu.RLock()
+		entries, ok = s.fileRecon[fileHash]
+		s.fileReconMu.RUnlock()
+	}
 	if !ok {
 		return ErrUnknownFile
 	}
@@ -143,15 +154,12 @@ func (s *Server) writeTerm(ctx context.Context, hash merklehash.Hash, chunkStart
 	}
 
 	s.xorbMu.Lock()
-	s.xorbInFlight[hash]++
-	s.xorbLastAccess[hash] = time.Now()
+	s.beginXorbReadLocked(hash)
+	if s.meta == nil {
+		s.xorbLastAccess[hash] = time.Now()
+	}
 	s.xorbMu.Unlock()
-	defer func() {
-		s.xorbMu.Lock()
-		s.xorbInFlight[hash]--
-		s.xorbMu.Unlock()
-	}()
-
+	defer s.finishXorbRead(hash)
 	data, err := s.xorbs.GetRange(ctx, hash.Hex(), rangeStart, rangeEnd-rangeStart)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {

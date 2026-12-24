@@ -2,6 +2,7 @@ package proxyhub
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -311,5 +312,115 @@ func TestExplorerUpstreamErrorMessages(t *testing.T) {
 				t.Fatal("explorerUpstreamError() returned an empty hint")
 			}
 		})
+	}
+}
+
+func TestExplorerDeduplicatesRevisionsAndGroupsByOwner(t *testing.T) {
+	s := New("http://127.0.0.1:1", "http://cas")
+
+	var cachedHash, missingHash merklehash.Hash
+	cachedHash[0] = 0xAA
+	missingHash[0] = 0xBB
+
+	// Same repo indexed under both main and commit SHA (as fetchRepoInfo does).
+	// Overview and group totals must count it once, not twice.
+	shaRev := "0123456789abcdef0123456789abcdef01234567"
+	for _, rev := range []string{"main", shaRev} {
+		s.Embedded.IngestFile("model", "Comfy-Org/ACE-Step-1.5", rev, "a.safetensors", "", 1024, cachedHash)
+		s.Embedded.IngestFile("model", "Comfy-Org/ACE-Step-1.5", rev, "config.json", "", 128, missingHash)
+	}
+	s.Embedded.IngestFile("model", "Comfy-Org/BiRefNet", "main", "b.safetensors", "", 2048, cachedHash)
+	s.Embedded.IngestFile("model", "Other/Standalone", "main", "c.bin", "", 512, missingHash)
+
+	s.CASStats = fakeCASStats{
+		present:  map[merklehash.Hash]bool{cachedHash: true},
+		xorbs:    1,
+		rawBytes: 1024,
+	}
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d", rec.Code)
+	}
+	html := rec.Body.String()
+	for _, want := range []string{
+		`Models cached</dt><dd class="stat-value">2 <span class="stat-total">of 3</span></dd>`,
+		`Files cached</dt><dd class="stat-value">2 <span class="stat-total">of 4</span></dd>`,
+		`<span class="owner-name">Comfy-Org</span>`,
+		`<span class="owner-count">2 models</span>`,
+		`<span class="sr-only">2 of 3 files cached in Comfy-Org</span>`,
+		`<span class="model-name">ACE-Step-1.5</span>`,
+		`<span class="model-name">BiRefNet</span>`,
+		`<span class="owner-name">Other</span>`,
+		`<span class="owner-count">1 model</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET / missing %q in:\n%s", want, html)
+		}
+	}
+}
+
+func TestExplorerPagination(t *testing.T) {
+	s := New("http://127.0.0.1:1", "http://cas")
+	for i := 1; i <= 25; i++ {
+		repo := fmt.Sprintf("org-%02d/model", i)
+		s.Embedded.IngestFile("model", repo, "main", "weights.bin", "", int64(i*100), merklehash.Hash{})
+	}
+
+	get := func(target string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	p1 := get("/")
+	for _, want := range []string{
+		"Showing 1–20 of 25 groups",
+		`<span class="owner-name">org-01</span>`,
+		`<span class="owner-name">org-20</span>`,
+		`href="/?page=2"`,
+		`Next →`,
+	} {
+		if !strings.Contains(p1, want) {
+			t.Errorf("page 1 missing %q", want)
+		}
+	}
+	if strings.Contains(p1, `<span class="owner-name">org-21</span>`) {
+		t.Errorf("page 1 should not include org-21")
+	}
+	if strings.Contains(p1, `<details class="owner-group" open>`) {
+		t.Errorf("page 1 with 20 groups should start collapsed")
+	}
+
+	p2 := get("/?page=2")
+	for _, want := range []string{
+		"Showing 21–25 of 25 groups",
+		`<span class="owner-name">org-21</span>`,
+		`<span class="owner-name">org-25</span>`,
+		`← Previous`,
+	} {
+		if !strings.Contains(p2, want) {
+			t.Errorf("page 2 missing %q", want)
+		}
+	}
+	if strings.Contains(p2, `<span class="owner-name">org-01</span>`) {
+		t.Errorf("page 2 should not include org-01")
+	}
+
+	// Out-of-range page clamps to the last page.
+	clamped := get("/?page=99")
+	if !strings.Contains(clamped, "Showing 21–25 of 25 groups") {
+		t.Errorf("page=99 should clamp to last page")
+	}
+
+	// Filtering opens matching groups automatically.
+	filtered := get("/?q=org-22")
+	if !strings.Contains(filtered, `<details class="owner-group" open>`) || !strings.Contains(filtered, `<span class="owner-name">org-22</span>`) {
+		t.Errorf("filtered result should auto-open matching group")
 	}
 }

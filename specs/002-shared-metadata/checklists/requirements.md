@@ -1,0 +1,1 @@
+- [x] Restart, replacement, sparse input and invalid writes each have observable acceptance criteria.

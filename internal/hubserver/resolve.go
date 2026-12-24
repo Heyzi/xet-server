@@ -19,21 +19,45 @@ import (
 // this resolve URL directly - so the GET path below only matters as a
 // fallback and is not exercised by a normal `hf download`.
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType, repoID, revision, filename string) {
-	rs := s.getOrCreateRepo(repoType, repoID)
-	vs, ok := rs.getRevision(revision)
-	if !ok {
-		slog.Debug("resolve revision lookup", "repoID", repoID, "revision", revision, "found", false)
-		http.NotFound(w, r)
-		return
-	}
+	var (
+		ref       *fileRef
+		commitOID string
+	)
+	if s.meta != nil {
+		sha256Hex, xetHash, sz, oid, found, err := s.meta.GetFile(r.Context(), repoType, repoID, revision, filename)
+		if err != nil {
+			http.Error(w, "lookup file: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !found {
+			slog.Debug("resolve lookup", "repoID", repoID, "revision", revision, "filename", filename, "found", false)
+			http.NotFound(w, r)
+			return
+		}
+		ref = &fileRef{Path: filename, SHA256Hex: sha256Hex, XetHash: xetHash, Size: sz}
+		if oid != "" {
+			commitOID = oid
+		} else {
+			commitOID = placeholderCommitOID
+		}
+	} else {
+		rs := s.getOrCreateRepo(repoType, repoID)
+		vs, ok := rs.getRevision(revision)
+		if !ok {
+			slog.Debug("resolve revision lookup", "repoID", repoID, "revision", revision, "found", false)
+			http.NotFound(w, r)
+			return
+		}
 
-	vs.mu.RLock()
-	ref, ok := vs.files[filename]
-	vs.mu.RUnlock()
-	slog.Debug("resolve lookup", "repoID", repoID, "revision", revision, "filename", filename, "found", ok)
-	if !ok {
-		http.NotFound(w, r)
-		return
+		vs.mu.RLock()
+		ref, ok = vs.files[filename]
+		vs.mu.RUnlock()
+		slog.Debug("resolve lookup", "repoID", repoID, "revision", revision, "filename", filename, "found", ok)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		commitOID = commitOIDOrPlaceholder(vs)
 	}
 
 	// ref.XetHash, when already known (e.g. this file was learned from an
@@ -72,7 +96,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 
 	refreshRoute := refreshRouteURL(r, repoType, repoID, revision)
 
-	w.Header().Set("X-Repo-Commit", commitOIDOrPlaceholder(vs))
+	w.Header().Set("X-Repo-Commit", commitOID)
 	w.Header().Set("ETag", `"`+ref.SHA256Hex+`"`)
 	w.Header().Set("X-Linked-Etag", `"`+ref.SHA256Hex+`"`)
 	w.Header().Set("X-Linked-Size", strconv.FormatInt(size, 10))
@@ -112,5 +136,8 @@ func commitOIDOrPlaceholder(vs *revisionState) string {
 	if vs.commitSeen {
 		return vs.commitOID
 	}
-	return "0000000000000000000000000000000000000000"
+	return placeholderCommitOID
 }
+
+// placeholderCommitOID is reported when the revision's commit is unknown.
+const placeholderCommitOID = "0000000000000000000000000000000000000000"

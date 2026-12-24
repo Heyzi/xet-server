@@ -117,6 +117,21 @@ func resolveHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// testCommitSHA is the commit fake upstreams report for a revision.
+const testCommitSHA = "0123456789abcdef0123456789abcdef01234567"
+
+// withRevisionSHA answers the commit lookup (GET .../revision/{rev}?expand=sha)
+// that precedes every cached tree fetch, and passes other requests to h.
+func withRevisionSHA(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/revision/") && r.URL.Query().Get("expand") == "sha" {
+			json.NewEncoder(w).Encode(map[string]string{"sha": testCommitSHA})
+			return
+		}
+		h(w, r)
+	}
+}
+
 const testXetHashHex = "abababababababababababababababababababababababababababababababab"
 
 // wantJSONError asserts resp carries this package's standard
@@ -465,7 +480,7 @@ func TestChaos_MalformedUpstreamJSONFallsBackToCache(t *testing.T) {
 // CompletesForAPatientClient for the upside this buys.
 func TestChaos_ListTreeHungSecondPageHasNoPerPageBound(t *testing.T) {
 	hangURL := newHangingHubURL(t)
-	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hubTS := httptest.NewServer(withRevisionSHA(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Link", "<"+hangURL+"/api/models/alice/my-model/tree/main?cursor=page2>; rel=\"next\"")
 		json.NewEncoder(w).Encode([]hfclient.TreeEntry{{Type: "file", Path: "README.md", Size: 10, OID: "aaa"}})
 	}))
@@ -507,7 +522,7 @@ func TestChaos_ListTreeSlowSecondPageStillCompletesForAPatientClient(t *testing.
 	}))
 	defer page2.Close()
 
-	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hubTS := httptest.NewServer(withRevisionSHA(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Link", "<"+page2.URL+"/api/models/alice/my-model/tree/main?cursor=page2>; rel=\"next\"")
 		json.NewEncoder(w).Encode([]hfclient.TreeEntry{{Type: "file", Path: "README.md", Size: 10, OID: "aaa"}})
 	}))

@@ -10,6 +10,7 @@ package casserver
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,10 +34,19 @@ import (
 // with a non-nil err means fileID is known but rangeHeader was
 // unsatisfiable (caller should 416) - distinguishing these two cases is
 // why this doesn't just return a single error.
-func (s *Server) reconstructionWindow(fileID merklehash.Hash, rangeHeader string) (entries []shardformat.FileDataSequenceEntry, rangeStart, rangeEnd int64, found bool, err error) {
-	s.fileReconMu.RLock()
-	entries, found = s.fileRecon[fileID]
-	s.fileReconMu.RUnlock()
+func (s *Server) reconstructionWindow(ctx context.Context, fileID merklehash.Hash, rangeHeader string) (entries []shardformat.FileDataSequenceEntry, rangeStart, rangeEnd int64, found bool, err error) {
+	if s.meta != nil {
+		var dbErr error
+		entries, found, dbErr = s.meta.GetFileRecon(ctx, fileID)
+		if dbErr != nil {
+			slog.Warn("casserver: get file_recon failed", "fileID", fileID.Hex(), "error", dbErr)
+			return nil, 0, 0, false, dbErr
+		}
+	} else {
+		s.fileReconMu.RLock()
+		entries, found = s.fileRecon[fileID]
+		s.fileReconMu.RUnlock()
+	}
 	if !found {
 		return nil, 0, 0, false, nil
 	}
@@ -66,6 +76,12 @@ func (s *Server) reconstructionWindow(fileID merklehash.Hash, rangeHeader string
 func (s *Server) IngestFileRecon(fileID merklehash.Hash, entries []shardformat.FileDataSequenceEntry) {
 	s.gcMu.RLock()
 	defer s.gcMu.RUnlock()
+	if s.meta != nil {
+		if err := s.meta.PutFileRecon(context.Background(), fileID, entries); err != nil {
+			slog.Warn("casserver: put file_recon failed", "fileID", fileID.Hex(), "error", err)
+		}
+		return
+	}
 	s.fileReconMu.Lock()
 	s.fileRecon[fileID] = entries
 	s.fileReconMu.Unlock()
@@ -78,6 +94,14 @@ func (s *Server) IngestFileRecon(fileID merklehash.Hash, entries []shardformat.F
 // entirely from local state or needs an upstream fetch (+ IngestFileRecon)
 // first.
 func (s *Server) HasFileRecon(fileID merklehash.Hash) bool {
+	if s.meta != nil {
+		_, ok, err := s.meta.GetFileRecon(context.Background(), fileID)
+		if err != nil {
+			slog.Warn("casserver: check file_recon failed", "fileID", fileID.Hex(), "error", err)
+			return false
+		}
+		return ok
+	}
 	s.fileReconMu.RLock()
 	defer s.fileReconMu.RUnlock()
 	_, ok := s.fileRecon[fileID]
@@ -90,6 +114,14 @@ func (s *Server) CachedFileRecon(hashes []merklehash.Hash) map[merklehash.Hash]b
 	present := make(map[merklehash.Hash]bool)
 	if len(hashes) == 0 {
 		return present
+	}
+	if s.meta != nil {
+		res, err := s.meta.CachedFileRecon(context.Background(), hashes)
+		if err != nil {
+			slog.Warn("casserver: cached file_recon batch failed", "error", err)
+			return present
+		}
+		return res
 	}
 	s.fileReconMu.RLock()
 	for _, h := range hashes {
@@ -104,6 +136,14 @@ func (s *Server) CachedFileRecon(hashes []merklehash.Hash) map[merklehash.Hash]b
 // XorbStorageStats returns the number of indexed xorbs and the sum of their
 // recorded raw (stored) byte lengths.
 func (s *Server) XorbStorageStats() (count int, rawBytes int64) {
+	if s.meta != nil {
+		c, b, err := s.meta.XorbStorageStats(context.Background())
+		if err != nil {
+			slog.Warn("casserver: xorb storage stats failed", "error", err)
+			return 0, 0
+		}
+		return c, b
+	}
 	s.xorbMu.RLock()
 	count = len(s.xorbRawLength)
 	for _, n := range s.xorbRawLength {
@@ -133,7 +173,7 @@ func (s *Server) handleReconstructionV1(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	entries, rangeStart, rangeEnd, found, err := s.reconstructionWindow(fileID, r.Header.Get("Range"))
+	entries, rangeStart, rangeEnd, found, err := s.reconstructionWindow(r.Context(), fileID, r.Header.Get("Range"))
 	if !found {
 		http.NotFound(w, r)
 		return
@@ -144,7 +184,7 @@ func (s *Server) handleReconstructionV1(w http.ResponseWriter, r *http.Request) 
 	}
 
 	baseURL := baseURLFromRequest(r)
-	resp, err := reconwire.BuildV1(entries, rangeStart, rangeEnd, s.lookupXorbFooter, s.xorbFetchURLFor(r.Context(), baseURL))
+	resp, err := reconwire.BuildV1(entries, rangeStart, rangeEnd, s.lookupXorbFooterFor(r.Context()), s.xorbFetchURLFor(r.Context(), baseURL))
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -172,7 +212,7 @@ func (s *Server) handleReconstructionV2(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	entries, rangeStart, rangeEnd, found, err := s.reconstructionWindow(fileID, r.Header.Get("Range"))
+	entries, rangeStart, rangeEnd, found, err := s.reconstructionWindow(r.Context(), fileID, r.Header.Get("Range"))
 	if !found {
 		http.NotFound(w, r)
 		return
@@ -183,7 +223,7 @@ func (s *Server) handleReconstructionV2(w http.ResponseWriter, r *http.Request) 
 	}
 
 	baseURL := baseURLFromRequest(r)
-	resp, err := reconwire.BuildV2(entries, rangeStart, rangeEnd, s.lookupXorbFooter, s.xorbFetchURLFor(r.Context(), baseURL))
+	resp, err := reconwire.BuildV2(entries, rangeStart, rangeEnd, s.lookupXorbFooterFor(r.Context()), s.xorbFetchURLFor(r.Context(), baseURL))
 	if err != nil {
 		httpError(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -199,13 +239,32 @@ func (s *Server) handleReconstructionV2(w http.ResponseWriter, r *http.Request) 
 // from a presigned URL, which we'd otherwise never observe at all.
 // Bumping here means eviction sees "about to be needed" even in the
 // presigned-URL case.
+func (s *Server) lookupXorbFooterFor(ctx context.Context) reconwire.FooterLookup {
+	return func(hash merklehash.Hash) (xorbformat.FooterV1, bool) {
+		return s.lookupXorbFooterContext(ctx, hash)
+	}
+}
+
 func (s *Server) lookupXorbFooter(hash merklehash.Hash) (xorbformat.FooterV1, bool) {
-	f, _, known := s.xorbMeta(context.Background(), hash)
+	return s.lookupXorbFooterContext(context.Background(), hash)
+}
+
+func (s *Server) lookupXorbFooterContext(ctx context.Context, hash merklehash.Hash) (xorbformat.FooterV1, bool) {
+	f, _, known := s.xorbMeta(ctx, hash)
 	if !known {
 		return xorbformat.FooterV1{}, false
 	}
+	now := time.Now()
+	if s.meta != nil {
+		if s.shouldTouchXorbDB(hash, now) {
+			if err := s.meta.TouchXorbAccess(ctx, []merklehash.Hash{hash}, now); err != nil {
+				slog.Debug("casserver: touch xorb access failed", "xorb", hash.Hex(), "error", err)
+			}
+		}
+		return f, true
+	}
 	s.xorbMu.Lock()
-	s.xorbLastAccess[hash] = time.Now()
+	s.xorbLastAccess[hash] = now
 	s.xorbMu.Unlock()
 	return f, true
 }
@@ -269,9 +328,9 @@ func (s *Server) handleChunkDedup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	shardBytes, known, err := s.dedupAnswer(hash)
+	shardBytes, known, err := s.dedupAnswerContext(r.Context(), hash)
 	if !known && s.rescanOnMiss() {
-		shardBytes, known, err = s.dedupAnswer(hash)
+		shardBytes, known, err = s.dedupAnswerContext(r.Context(), hash)
 	}
 	if err != nil {
 		httpError(w, "build dedup answer: "+err.Error(), http.StatusInternalServerError)

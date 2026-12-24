@@ -39,8 +39,12 @@ type commitResponse struct {
 // created implicitly, matching how pushing to a new branch name creates
 // it on a real repo.
 func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, repoID, revision string) {
-	rs := s.getOrCreateRepo(repoType, repoID)
-	vs := rs.getOrCreateRevision(revision)
+	var rs *repoState
+	var vs *revisionState
+	if s.meta == nil {
+		rs = s.getOrCreateRepo(repoType, repoID)
+		vs = rs.getOrCreateRevision(revision)
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	scanner := bufio.NewScanner(r.Body)
@@ -80,9 +84,31 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 		return
 	}
 
+	if s.meta != nil {
+		paths := make([]string, len(pending))
+		shas := make([]string, len(pending))
+		sizes := make([]int64, len(pending))
+		for i, ref := range pending {
+			paths[i] = ref.Path
+			shas[i] = ref.SHA256Hex
+			sizes[i] = ref.Size
+		}
+		if err := s.meta.CommitFiles(r.Context(), repoType, repoID, revision, oid, paths, shas, sizes); err != nil {
+			httpErrorJSON(w, "persist commit: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, commitResponse{
+			CommitOID: oid,
+			CommitURL: "/" + repoID + "/commit/" + oid,
+		})
+		return
+	}
 	vs.mu.Lock()
 	for _, ref := range pending {
 		vs.files[ref.Path] = ref
+	}
+	if !vs.commitSeen || vs.commitOID != oid {
+		vs.generation++
 	}
 	vs.commitOID = oid
 	vs.commitSeen = true

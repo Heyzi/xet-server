@@ -21,7 +21,7 @@ import (
 
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
-	"github.com/guilt/xet-server/internal/merklehash"
+	"github.com/guilt/xet-server/internal/hubserver"
 )
 
 // commitLine mirrors one line of the ndjson commit payload
@@ -57,6 +57,13 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 		return
 	}
 	path := "/api/" + repoType + "s/" + repoID + "/commit/" + url.PathEscape(revision)
+	// Read before the relay, so a newer commit that another request
+	// publishes meanwhile is not replaced by this one.
+	var base int64
+	var baseErr error
+	if !s.NoCache {
+		base, _, baseErr = s.Embedded.RevisionGeneration(r.Context(), repoType, repoID, revision)
+	}
 	resp, err := s.Hub.RelayRaw(r.Context(), auth.CredentialFromRequest(r), http.MethodPost, path, "application/x-ndjson", bytes.NewReader(raw))
 	if err != nil {
 		writeUpstreamError(w, err)
@@ -69,13 +76,15 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 		return
 	}
 
-	if !s.NoCache {
+	if !s.NoCache && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		// Best-effort bookkeeping mirror of the commit's effect into
 		// Embedded, so a subsequent read is already a local hit. Failures
 		// are logged, never fatal - the caller's own commit already
 		// succeeded upstream.
+		var files []hubserver.FileRef
 		scanner := bufio.NewScanner(bytes.NewReader(raw))
 		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+		valid := true
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if len(line) == 0 {
@@ -83,17 +92,25 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 			}
 			var cl commitLine
 			if err := json.Unmarshal(line, &cl); err != nil {
-				slog.Debug("proxyhub: commit ingest: skip unparsable ndjson line", "error", err)
-				continue
+				valid = false
+				break
 			}
 			if cl.Key != "lfsFile" {
 				continue
 			}
-			s.Embedded.IngestFile(repoType, repoID, revision, cl.Value.Path, cl.Value.OID, cl.Value.Size, merklehash.Hash{})
+			files = append(files, hubserver.FileRef{Path: cl.Value.Path, SHA256Hex: cl.Value.OID, Size: cl.Value.Size})
 		}
 		var result hfclient.CommitResult
-		if err := json.Unmarshal(respBody, &result); err == nil && result.CommitOID != "" {
-			s.Embedded.IngestCommit(repoType, repoID, revision, result.CommitOID)
+		if !valid || scanner.Err() != nil || json.Unmarshal(respBody, &result) != nil {
+			slog.Warn("commit cache update skipped: incomplete commit")
+		} else if baseErr != nil {
+			slog.Warn("commit cache update skipped", "error", baseErr)
+		} else if _, err := s.Embedded.PublishRevision(r.Context(), repoType, repoID, revision, hubserver.RevisionObservation{
+			CommitOID:      result.CommitOID,
+			BaseGeneration: base,
+			Files:          files,
+		}); err != nil && !errors.Is(err, hubserver.ErrRevisionConflict) {
+			slog.Warn("commit cache update failed", "error", err)
 		}
 	}
 

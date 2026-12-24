@@ -163,6 +163,9 @@ func (s *Server) gcStore() (storage.Deleter, storage.Enumerator, bool) {
 // a crash cannot restore an index that still advertises deleted xorbs.
 func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) {
 	report := GCReport{DryRun: opts.DryRun, GraceSeconds: int64(opts.Grace / time.Second)}
+	if s.meta != nil {
+		return report, errors.New("casserver: gc is not yet supported with an external metadata store (multi-replica Postgres mode)")
+	}
 	deleter, enumerator, ok := s.gcStore()
 	if !ok {
 		return report, ErrGCUnsupported

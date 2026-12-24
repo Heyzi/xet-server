@@ -1,5 +1,10 @@
 package hubserver
 
+import (
+	"context"
+	"log/slog"
+)
+
 // FileSHA256s returns the plain SHA-256 of every file any revision of
 // any repo lists - the files `hf upload` committed through this shim.
 // The CAS's garbage collector keeps these regardless of the keep list a
@@ -9,6 +14,14 @@ package hubserver
 // here (docs/GIT_LFS.md, known limits), which is why that keep list
 // exists.
 func (s *Server) FileSHA256s() []string {
+	if s.meta != nil {
+		out, err := s.meta.FileSHA256s(context.Background())
+		if err != nil {
+			slog.Warn("hubserver: list file sha256s failed", "error", err)
+			return nil
+		}
+		return out
+	}
 	s.mu.RLock()
 	repos := make([]*repoState, 0, len(s.repos))
 	for _, rs := range s.repos {

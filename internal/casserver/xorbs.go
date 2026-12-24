@@ -179,15 +179,24 @@ func (s *Server) storePreparedXorb(ctx context.Context, claimedHash merklehash.H
 	s.gcMu.RLock()
 	defer s.gcMu.RUnlock()
 	alreadyIndexed := s.HasXorbFooter(claimedHash)
-	if alreadyIndexed {
-		written, err = s.xorbs.Put(ctx, claimedHash.Hex(), r, size)
-	} else {
-		written, err = s.putXorb(ctx, claimedHash.Hex(), r, size)
+	put := func() error {
+		var putErr error
+		if alreadyIndexed {
+			written, putErr = s.xorbs.Put(ctx, claimedHash.Hex(), r, size)
+		} else {
+			written, putErr = s.putXorb(ctx, claimedHash.Hex(), r, size)
+		}
+		return putErr
 	}
-	if err != nil {
+	if s.meta != nil {
+		if err := s.meta.PublishXorb(ctx, claimedHash, compactFooter(footer), size, time.Now(), put); err != nil {
+			return false, fmt.Errorf("publish xorb: %w", err)
+		}
+		return written, nil
+	}
+	if err := put(); err != nil {
 		return false, fmt.Errorf("store xorb: %w", err)
 	}
-
 	s.xorbMu.Lock()
 	s.xorbFooters[claimedHash] = compactFooter(footer)
 	s.xorbRawLength[claimedHash] = size
@@ -204,6 +213,14 @@ func (s *Server) storePreparedXorb(ctx context.Context, claimedHash merklehash.H
 // be built entirely from local state, or needs to fetch/ingest the xorb
 // first.
 func (s *Server) HasXorbFooter(hash merklehash.Hash) bool {
+	if s.meta != nil {
+		_, _, hasFooter, found, err := s.meta.GetXorbMeta(context.Background(), hash)
+		if err != nil {
+			slog.Warn("casserver: check xorb footer failed", "xorb", hash.Hex(), "error", err)
+			return false
+		}
+		return found && hasFooter
+	}
 	s.xorbMu.RLock()
 	defer s.xorbMu.RUnlock()
 	_, ok := s.xorbFooters[hash]
@@ -238,21 +255,28 @@ func (s *Server) handleFetchXorb(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	s.xorbMu.Lock()
-	if _, stillKnown := s.xorbRawLength[hash]; !stillKnown {
-		s.xorbMu.Unlock()
-		http.NotFound(w, r)
-		return
-	}
-	s.xorbLastAccess[hash] = time.Now()
-	s.xorbInFlight[hash]++
-	s.xorbMu.Unlock()
-	defer func() {
+	now := time.Now()
+	if s.meta != nil {
 		s.xorbMu.Lock()
-		s.xorbInFlight[hash]--
+		s.beginXorbReadLocked(hash)
 		s.xorbMu.Unlock()
-	}()
-
+		if s.shouldTouchXorbDB(hash, now) {
+			if err := s.meta.TouchXorbAccess(r.Context(), []merklehash.Hash{hash}, now); err != nil {
+				slog.Debug("casserver: touch xorb access failed", "xorb", hash.Hex(), "error", err)
+			}
+		}
+	} else {
+		s.xorbMu.Lock()
+		if _, stillKnown := s.xorbRawLength[hash]; !stillKnown {
+			s.xorbMu.Unlock()
+			http.NotFound(w, r)
+			return
+		}
+		s.xorbLastAccess[hash] = now
+		s.beginXorbReadLocked(hash)
+		s.xorbMu.Unlock()
+	}
+	defer s.finishXorbRead(hash)
 	start, end, hasRange, err := parseByteRange(r.Header.Get("Range"), total)
 	if err != nil {
 		httpError(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
@@ -268,6 +292,10 @@ func (s *Server) handleFetchXorb(w http.ResponseWriter, r *http.Request) {
 		data, err = s.xorbs.Get(r.Context(), hash.Hex())
 	}
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			http.NotFound(w, r)
+			return
+		}
 		httpError(w, "fetch xorb: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

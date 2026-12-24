@@ -3,12 +3,15 @@ package proxyhub
 // HEAD negotiates Xet. Direct HTTP GET uses download.go.
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
+	"github.com/guilt/xet-server/internal/hubserver"
 )
 
 // handleResolve serves one file's resolve metadata. repoType comes from
@@ -49,8 +52,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 	// cross principals or revisions.
 	treeKey := cacheKey(repoType, repoID, revision, credFP)
 	_, treeKnown, _ := s.treeFreshness.Get(treeKey, -1)
-	if s.Embedded.HasResolvableFile(repoType, repoID, revision, filename) &&
-		(s.resolveFreshness.Fresh(key, s.CacheTTL) || treeKnown) {
+	if (s.resolveFreshness.Fresh(key, s.CacheTTL) || treeKnown) && s.Embedded.HasResolvableFile(repoType, repoID, revision, filename) {
 		s.cacheHits.Add(1)
 		s.Embedded.ServeHTTP(w, r)
 		return
@@ -59,17 +61,46 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 
 	info, err, shared := s.resolveFlight.DoContext(r.Context(), key, func(ctx context.Context) (*hfclient.ResolveInfo, error) {
 		r := r.WithContext(ctx)
+		// Read before the upstream call: a newer commit published by
+		// another request meanwhile must not be replaced by this answer.
+		base, _, baseErr := s.Embedded.RevisionGeneration(ctx, repoType, repoID, revision)
 		callCtx, cancel := s.callContext(r)
 		defer cancel()
 		start := time.Now()
 		res, err := s.Hub.Resolve(callCtx, cred, repoType, repoID, revision, filename)
 		s.observeUpstream("hub_resolve", start, err)
+		if err != nil {
+			return nil, err
+		}
+		if res.XetHash != "" {
+			if baseErr != nil {
+				return res, baseErr
+			}
+			hash := parseXetHashHex(res.XetHash)
+			file := hubserver.FileRef{Path: filename, SHA256Hex: trimQuotes(res.ETag), Size: res.LinkedSize, XetHash: hash}
+			if _, err := s.Embedded.PublishRevision(ctx, repoType, repoID, revision, hubserver.RevisionObservation{
+				CommitOID:      res.RepoCommit,
+				BaseGeneration: base,
+				Files:          []hubserver.FileRef{file},
+			}); err != nil {
+				if !errors.Is(err, hubserver.ErrRevisionConflict) {
+					slog.Warn("cache resolve", "error", err)
+				}
+				return res, err
+			}
+			s.recordFileSize(hash, res.LinkedSize)
+			s.resolveFreshness.MarkFresh(key)
+		}
 		return res, err
 	})
 	if shared {
 		s.singleflightShared.Add(1)
 	}
 	if err != nil {
+		if info != nil && info.XetHash != "" {
+			writeResolveHeaders(w, r, repoType, repoID, revision, info)
+			return
+		}
 		if !transient(err) && s.downloads != nil {
 			if s.downloads.invalidate(s.indexPath(r, r.URL.EscapedPath())) {
 				s.dlMetrics.invalidations[DownloadSourceResolveHead].Add(1)
@@ -83,7 +114,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 		// Only this credential's own prior successful fetch may back a
 		// stale serve - see handleRepoInfo's identical note.
 		_, known, _ := s.resolveFreshness.Get(key, -1)
-		if !isAuthFailure(err) && (known || treeKnown || s.downloads == nil) && s.Embedded.HasFile(repoType, repoID, revision, filename) {
+		if !isAuthFailure(err) && (known || treeKnown || (s.downloads == nil && !s.Embedded.HasMetaStore())) && s.Embedded.HasFile(repoType, repoID, revision, filename) {
 			s.staleFallbacks.Add(1)
 			s.Embedded.ServeHTTP(w, r)
 			return
@@ -108,15 +139,72 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 		return
 	}
 
-	xetHash := parseXetHashHex(info.XetHash)
-	s.recordFileSize(xetHash, info.LinkedSize)
-	s.Embedded.IngestFile(repoType, repoID, revision, filename, trimQuotes(info.ETag), info.LinkedSize, xetHash)
-	if info.RepoCommit != "" {
-		s.Embedded.IngestCommit(repoType, repoID, revision, info.RepoCommit)
+	// A concurrent publication of another commit can replace the file rows
+	// between the publication above and this read. Answer from the
+	// upstream response instead of a spurious 404.
+	fw := &notFoundFallbackWriter{w: w, header: make(http.Header)}
+	s.Embedded.ServeHTTP(fw, r)
+	if fw.notFound {
+		writeResolveHeaders(w, r, repoType, repoID, revision, info)
 	}
-	s.resolveFreshness.MarkFresh(key)
-	s.Embedded.ServeHTTP(w, r)
 }
+
+// notFoundFallbackWriter passes a response through unless its status is
+// 404, in which case nothing is written and notFound is set. Headers are
+// buffered until the status is known.
+type notFoundFallbackWriter struct {
+	w        http.ResponseWriter
+	header   http.Header
+	decided  bool
+	notFound bool
+}
+
+func (f *notFoundFallbackWriter) Header() http.Header {
+	if f.decided && !f.notFound {
+		return f.w.Header()
+	}
+	return f.header
+}
+
+func (f *notFoundFallbackWriter) WriteHeader(code int) {
+	if f.decided {
+		if !f.notFound {
+			f.w.WriteHeader(code)
+		}
+		return
+	}
+	f.decided = true
+	if code == http.StatusNotFound {
+		f.notFound = true
+		return
+	}
+	dst := f.w.Header()
+	for k, v := range f.header {
+		dst[k] = v
+	}
+	f.w.WriteHeader(code)
+}
+
+func (f *notFoundFallbackWriter) Write(b []byte) (int, error) {
+	if !f.decided {
+		f.WriteHeader(http.StatusOK)
+	}
+	if f.notFound {
+		return len(b), nil
+	}
+	return f.w.Write(b)
+}
+
+func (f *notFoundFallbackWriter) Flush() {
+	if f.decided && !f.notFound {
+		if fl, ok := f.w.(http.Flusher); ok {
+			fl.Flush()
+		}
+	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (f *notFoundFallbackWriter) Unwrap() http.ResponseWriter { return f.w }
 
 // writeResolveHeaders is the -no-cache path's own header writer,
 // matching hubserver's exact header set without needing Embedded at

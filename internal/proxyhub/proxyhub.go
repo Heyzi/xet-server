@@ -139,12 +139,14 @@ type Server struct {
 	// it, though there's rarely a reason to for a JSON-sized response.
 	MetadataCallTimeout time.Duration
 
-	repoInfoFreshness *ttlCache[struct{}]
-	treeFreshness     *ttlCache[struct{}]
+	repoInfoFreshness *ttlCache[int64] // value: published revision generation
+	treeFreshness     *ttlCache[int64] // value: published revision generation
 	resolveFreshness  *ttlCache[struct{}]
 
 	xetTokenCache *ttlCache[*hfclient.XetToken]
 	casURL        atomic.Pointer[string]
+	routeFlight   singleflight.Group[string]
+	stateStore    StateStore
 	hubOrigin     *url.URL
 
 	// accessTokenIndex maps a relayed xet access token back to the Hub
@@ -171,8 +173,8 @@ type Server struct {
 	authenticator atomic.Pointer[auth.Authenticator]
 	rateLimiter   atomic.Pointer[ratelimit.Limiter]
 
-	repoInfoFlight singleflight.Group[*hfclient.RepoInfo]
-	treeFlight     singleflight.Group[[]hfclient.TreeEntry]
+	repoInfoFlight singleflight.Group[repoInfoFetch]
+	treeFlight     singleflight.Group[treeFetch]
 	resolveFlight  singleflight.Group[*hfclient.ResolveInfo]
 	xetTokenFlight singleflight.Group[*hfclient.XetToken]
 
@@ -202,8 +204,8 @@ func New(hubBaseURL, casBaseURL string) *Server {
 		mux:                 http.NewServeMux(),
 		CacheTTL:            -1,
 		MetadataCallTimeout: callDefaultTimeout,
-		repoInfoFreshness:   newTTLCache[struct{}](),
-		treeFreshness:       newTTLCache[struct{}](),
+		repoInfoFreshness:   newTTLCache[int64](),
+		treeFreshness:       newTTLCache[int64](),
 		resolveFreshness:    newTTLCache[struct{}](),
 		xetTokenCache:       newTTLCache[*hfclient.XetToken](),
 		accessTokenIndex:    make(map[string]tokenRecord),
@@ -278,8 +280,21 @@ func (s *Server) MissingXorbs(context.Context, merklehash.Hash) ([]merklehash.Ha
 // same answer can be given again without a repeat upstream call.
 func (s *Server) FileSize(xetHash merklehash.Hash) (int64, bool) {
 	s.fileSizeMu.RLock()
-	defer s.fileSizeMu.RUnlock()
 	size, ok := s.fileSizeByXetHash[xetHash]
+	s.fileSizeMu.RUnlock()
+	if !ok && s.Embedded.HasMetaStore() {
+		size, ok = s.Embedded.SharedFileSize(xetHash)
+		// Only cache positive sizes for immutable content hashes. A zero
+		// from a sparse listing can be enriched by another replica later.
+		if ok && size > 0 {
+			s.fileSizeMu.Lock()
+			if len(s.fileSizeByXetHash) >= 4096 {
+				clear(s.fileSizeByXetHash)
+			}
+			s.fileSizeByXetHash[xetHash] = size
+			s.fileSizeMu.Unlock()
+		}
+	}
 	return size, ok
 }
 
@@ -287,7 +302,7 @@ func (s *Server) FileSize(xetHash merklehash.Hash) (int64, bool) {
 // to answer later. Called by every IngestFile call site in this package
 // that has a real, non-zero xetHash and a size to go with it.
 func (s *Server) recordFileSize(xetHash merklehash.Hash, size int64) {
-	if xetHash.IsZero() {
+	if s.Embedded.HasMetaStore() || xetHash.IsZero() {
 		return
 	}
 	s.fileSizeMu.Lock()
@@ -304,6 +319,9 @@ func (s *Server) recordFileSize(xetHash merklehash.Hash, size int64) {
 // hubserver's resolve handler returns 404 for a file the proxy can
 // actually serve. Call once after LoadSnapshot, before serving.
 func (s *Server) RehydrateFileSizes() {
+	if s.Embedded.HasMetaStore() {
+		return
+	}
 	sizes := s.Embedded.FileSizesByXetHash()
 	if len(sizes) == 0 {
 		return

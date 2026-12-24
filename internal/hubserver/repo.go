@@ -57,6 +57,14 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request, princi
 		return
 	}
 
+	if s.meta != nil {
+		if err := s.meta.EnsureRepo(r.Context(), repoType, repoID); err != nil {
+			httpErrorJSON(w, "create repo: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, createRepoResponse{URL: repoID})
+		return
+	}
 	s.getOrCreateRepo(repoType, repoID)
 
 	writeJSON(w, createRepoResponse{URL: repoID})
@@ -128,20 +136,63 @@ type repoSibling struct {
 // catch) when this header is present; a plain 404 falls through to a
 // generic, uncaught HfHubHTTPError instead.
 func (s *Server) handleRepoInfo(w http.ResponseWriter, r *http.Request, repoType, repoID, revision string) {
-	rs := s.getOrCreateRepo(repoType, repoID)
-	vs, ok := rs.getRevision(revision)
-	if !ok {
+	siblings, _, exists, err := s.repoSiblings(r, repoType, repoID, revision)
+	if err != nil {
+		httpErrorJSON(w, "repo info: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !exists {
 		w.Header().Set("X-Error-Code", "RevisionNotFound")
 		http.NotFound(w, r)
 		return
 	}
+	writeJSON(w, repoInfoResponse{ID: repoID, SHA: revision, Siblings: siblings})
+}
+
+// ServeRepoInfoAt writes the repo info of repoType/repoID/revision only when
+// the sibling list was read at the given generation (see
+// RevisionGeneration). It writes nothing and returns false when the
+// revision is missing or has moved to another generation. An authorization
+// failure is written as the response and reported as served.
+func (s *Server) ServeRepoInfoAt(w http.ResponseWriter, r *http.Request, repoType, repoID, revision string, generation int64) (bool, error) {
+	if _, ok := s.requireRepoScope(w, r, auth.ScopeRead, auth.Repo{Type: repoType, ID: repoID}); !ok {
+		return true, nil
+	}
+	siblings, gen, exists, err := s.repoSiblings(r, repoType, repoID, revision)
+	if err != nil || !exists || gen != generation {
+		return false, err
+	}
+	writeJSON(w, repoInfoResponse{ID: repoID, SHA: revision, Siblings: siblings})
+	return true, nil
+}
+
+// repoSiblings returns the file names and the generation of one consistent
+// read of the revision.
+func (s *Server) repoSiblings(r *http.Request, repoType, repoID, revision string) ([]repoSibling, int64, bool, error) {
+	if s.meta != nil {
+		paths, gen, exists, err := s.meta.ListPaths(r.Context(), repoType, repoID, revision)
+		if err != nil || !exists {
+			return nil, 0, exists, err
+		}
+		siblings := make([]repoSibling, len(paths))
+		for i, p := range paths {
+			siblings[i] = repoSibling{RFilename: p}
+		}
+		return siblings, gen, true, nil
+	}
+	rs := s.getOrCreateRepo(repoType, repoID)
+	vs, ok := rs.getRevision(revision)
+	if !ok {
+		return nil, 0, false, nil
+	}
 	vs.mu.RLock()
+	gen := vs.generation
 	siblings := make([]repoSibling, 0, len(vs.files))
 	for path := range vs.files {
 		siblings = append(siblings, repoSibling{RFilename: path})
 	}
 	vs.mu.RUnlock()
-	writeJSON(w, repoInfoResponse{ID: repoID, SHA: revision, Siblings: siblings})
+	return siblings, gen, true, nil
 }
 
 // handleCreateBranch implements POST /api/{repo_type}s/{repo_id}/branch/{branch}:
@@ -154,6 +205,14 @@ func (s *Server) handleRepoInfo(w http.ResponseWriter, r *http.Request, repoType
 // waiting for the first commit, so a caller that checks "does this
 // branch exist" immediately afterward (e.g. via handleRepoInfo) sees it.
 func (s *Server) handleCreateBranch(w http.ResponseWriter, r *http.Request, repoType, repoID, branch string) {
+	if s.meta != nil {
+		if err := s.meta.EnsureRevision(r.Context(), repoType, repoID, branch); err != nil {
+			httpErrorJSON(w, "create branch: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	rs := s.getOrCreateRepo(repoType, repoID)
 	rs.getOrCreateRevision(branch)
 	w.WriteHeader(http.StatusOK)
@@ -182,7 +241,14 @@ type xetTokenResponse struct {
 // accepts, matching this server's behavior before tokens carried any
 // meaning.
 func (s *Server) handleXetToken(w http.ResponseWriter, r *http.Request, repoType, repoID string, scope auth.Scope, subject string) {
-	s.getOrCreateRepo(repoType, repoID)
+	if s.meta != nil {
+		if err := s.meta.EnsureRepo(r.Context(), repoType, repoID); err != nil {
+			httpErrorJSON(w, "ensure repo: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		s.getOrCreateRepo(repoType, repoID)
+	}
 
 	token, exp, err := s.mintToken(scope, subject, auth.Repo{Type: repoType, ID: repoID})
 	if err != nil {

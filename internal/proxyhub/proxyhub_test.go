@@ -263,7 +263,7 @@ func TestXetToken_NoCacheStillRecordsUpstreamCASBaseURL(t *testing.T) {
 
 func TestListTree_MissIngestsFilesAndServesLocally(t *testing.T) {
 	fetches := 0
-	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hubTS := httptest.NewServer(withRevisionSHA(func(w http.ResponseWriter, r *http.Request) {
 		fetches++
 		json.NewEncoder(w).Encode([]hfclient.TreeEntry{
 			{Type: "file", Path: "README.md", Size: 10, OID: "aaa"},
@@ -310,7 +310,7 @@ func TestListTree_DirectoryEntriesNotIngestedOrServedAsFiles(t *testing.T) {
 	// is the regression test for that bug: directories must be dropped at
 	// ingest and never appear in the served listing.
 	fetches := 0
-	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hubTS := httptest.NewServer(withRevisionSHA(func(w http.ResponseWriter, r *http.Request) {
 		fetches++
 		json.NewEncoder(w).Encode([]hfclient.TreeEntry{
 			{Type: "file", Path: "README.md", Size: 10, OID: "aaa"},

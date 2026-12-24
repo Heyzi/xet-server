@@ -21,11 +21,28 @@ import (
 	"github.com/guilt/xet-server/internal/storage/s3store"
 )
 
-func readyHandler(ctx context.Context) http.HandlerFunc {
+type readinessPinger interface {
+	Ping(ctx context.Context) error
+}
+
+func readyHandler(ctx context.Context, pinger ...readinessPinger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
+		}
+		for _, p := range pinger {
+			if p == nil {
+				continue
+			}
+			pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			err := p.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				slog.Warn("readiness ping failed", "error", err)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	}
@@ -116,6 +133,25 @@ func newXorbStore(dataDir string) (storage.Store, *s3store.Store, error) {
 	snaps.Observe = proxyMetrics.recordS3
 	proxyMetrics.s3Enabled.Store(true)
 	return xorbs, snaps, nil
+}
+
+func newS3ShardStore() storage.Store {
+	bucket := strings.TrimSpace(os.Getenv("S3_BUCKET"))
+	if bucket == "" {
+		return nil
+	}
+	endpoint := strings.TrimSpace(os.Getenv("S3_ENDPOINT"))
+	region := strings.TrimSpace(os.Getenv("S3_REGION"))
+	accessKey := strings.TrimSpace(os.Getenv("S3_ACCESS_KEY_ID"))
+	secretKey := strings.TrimSpace(os.Getenv("S3_SECRET_ACCESS_KEY"))
+	prefix := strings.TrimSpace(os.Getenv("S3_PREFIX"))
+	if prefix != "" && !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	st := s3store.New(endpoint, bucket, prefix, accessKey, secretKey, region)
+	st.VirtualHost = parseBoolEnv("S3_VIRTUAL_HOST")
+	st.Observe = proxyMetrics.recordS3
+	return st
 }
 
 func parseBoolEnv(name string) bool {

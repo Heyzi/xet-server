@@ -62,6 +62,9 @@ func (s *Server) handleXetToken(w http.ResponseWriter, r *http.Request, repoType
 				start := time.Now()
 				res, err := s.Hub.GetXetToken(callCtx, cred, repoType, repoID, revision, kind)
 				s.observeUpstream("hub_xet_token", start, err)
+				if err == nil {
+					s.publishCASURL(ctx, res.CasURL)
+				}
 				return res, err
 			},
 		)
@@ -77,17 +80,22 @@ func (s *Server) handleXetToken(w http.ResponseWriter, r *http.Request, repoType
 	s.recordAndWriteToken(w, tok, key, cred, repoType, repoID, revision, kind)
 }
 
-func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetToken, key string, cred auth.CredentialHelper, repoType, repoID, revision string, kind hfclient.XetTokenKind) {
+// StateStore persists small cluster-shared runtime settings (such as the
+// upstream CAS base URL learned via xet-token relays) so multiple xet-proxyd
+// replicas can discover them without sharing local memory.
+type StateStore interface {
+	Get(ctx context.Context, key string) (string, bool, error)
+	Set(ctx context.Context, key, value string) error
+}
 
-	if tok.CasURL != "" {
-		// Recorded regardless of NoCache: this is routing state (which
-		// real CAS base URL to point the CAS-facing proxy at), not cached
-		// user data - withholding it under -no-cache would leave
-		// UpstreamCASBaseURL permanently unanswered, 503ing every CAS
-		// request even though every Hub call is still relayed live.
-		u := tok.CasURL
-		s.casURL.Store(&u)
-	}
+const upstreamCASURLStateKey = "upstream_cas_url"
+
+// SetStateStore configures an optional shared runtime state backend.
+func (s *Server) SetStateStore(store StateStore) {
+	s.stateStore = store
+}
+
+func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetToken, key string, cred auth.CredentialHelper, repoType, repoID, revision string, kind hfclient.XetTokenKind) {
 
 	// Remember which credential minted this access token so a later
 	// CAS-port 401 presenting it can be healed with a fresh replacement
@@ -107,19 +115,46 @@ func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetTok
 	writeJSON(w, rewritten)
 }
 
-// UpstreamCASBaseURL returns the most recently observed real upstream
-// CAS base URL, or "" if none has been seen yet. Only ever reads
-// present, never fresh - this cache has no periodic re-check to
-// perform (the value only ever changes as a side effect of a real
-// xet-token relay above, not on any TTL-driven schedule), so the ttl
-// argument to Get is inert here; -1 makes that explicit rather than
-// implying s.CacheTTL is meaningfully in play.
-func (s *Server) UpstreamCASBaseURL() (string, bool) {
-	p := s.casURL.Load()
-	if p == nil {
-		return "", false
+// Publish only live Hub observations. Replaying a cached token must not
+// revert a route learned by another replica.
+func (s *Server) publishCASURL(ctx context.Context, u string) {
+	if u == "" {
+		return
 	}
-	return *p, true
+	s.casURL.Store(&u)
+	if s.stateStore != nil {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := s.stateStore.Set(ctx, upstreamCASURLStateKey, u); err != nil {
+			slog.Warn("proxyhub: persist upstream CAS URL failed", "error", err)
+		}
+	}
+}
+
+// UpstreamCASBaseURL uses the last known route during a database outage.
+func (s *Server) UpstreamCASBaseURL() (string, bool) {
+	if s.stateStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		u, err, _ := s.routeFlight.DoContext(ctx, upstreamCASURLStateKey, func(work context.Context) (string, error) {
+			route, ok, err := s.stateStore.Get(work, upstreamCASURLStateKey)
+			if err != nil || !ok || route == "" {
+				return "", err
+			}
+			s.casURL.Store(&route)
+			return route, nil
+		})
+		if err == nil && u != "" {
+			return u, true
+		}
+		if err != nil {
+			slog.Warn("proxyhub: load upstream CAS URL failed", "error", err)
+		}
+	}
+	if p := s.casURL.Load(); p != nil {
+		return *p, true
+	}
+	return "", false
 }
 
 // fetchTokenCache is the xet-token-specific cache policy. It is stricter
@@ -237,10 +272,7 @@ func (s *Server) FreshXetTokenFor(ctx context.Context, presentedToken string) (s
 	// replacement token: the xet-token cache entry (so a future refresh
 	// serves the fresh value) and the upstream CAS URL routing state.
 	s.xetTokenCache.Set(rec.cacheKey, fresh)
-	if fresh.CasURL != "" {
-		u := fresh.CasURL
-		s.casURL.Store(&u)
-	}
+	s.publishCASURL(ctx, fresh.CasURL)
 	s.recordAccessToken(fresh.AccessToken, rec)
 	return fresh.AccessToken, true
 }

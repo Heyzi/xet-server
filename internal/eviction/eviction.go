@@ -107,6 +107,18 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 	if sw.Budget <= 0 {
 		return
 	}
+	if guard, ok := sw.Registry.(interface {
+		WithSweep(context.Context, func() error) error
+	}); ok {
+		if err := guard.WithSweep(ctx, func() error { sw.sweep(ctx); return nil }); err != nil {
+			slog.Warn("eviction: sweep skipped", "error", err)
+		}
+		return
+	}
+	sw.sweep(ctx)
+}
+
+func (sw *Sweeper) sweep(ctx context.Context) {
 	total, err := sw.Store.TotalBytes(ctx)
 	if err != nil {
 		slog.Warn("eviction: measure storage size", "error", err)
@@ -116,23 +128,31 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 		return
 	}
 
-	candidates := sw.Registry.EvictionCandidates()
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].LastAccess.Before(candidates[j].LastAccess)
-	})
-
-	for _, c := range candidates {
-		if ctx.Err() != nil {
-			return
+	visit := func(c Candidate) bool {
+		if ctx.Err() != nil || total <= sw.Budget {
+			return false
 		}
-		if total <= sw.Budget {
-			break
+		remove := func() error { return sw.Store.Delete(ctx, c.Key) }
+		var removed bool
+		var err error
+		if guard, ok := sw.Registry.(interface {
+			Evict(context.Context, Candidate, func() error) (bool, error)
+		}); ok {
+			removed, err = guard.Evict(ctx, c, remove)
+		} else {
+			err = remove()
+			if err == nil {
+				sw.Registry.ForgetKey(c.Key)
+				removed = true
+			}
 		}
-		if err := sw.Store.Delete(ctx, c.Key); err != nil {
+		if err != nil {
 			slog.Warn("eviction: delete blob", "key", c.Key, "error", err)
-			continue
+			return true
 		}
-		sw.Registry.ForgetKey(c.Key)
+		if !removed {
+			return true
+		}
 		total -= c.Size
 
 		sw.evictionsTotal.Add(1)
@@ -140,6 +160,17 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 
 		slog.Info("eviction: evicted blob", "key", c.Key, "reason", "over storage budget",
 			"bytesFreed", c.Size, "lastAccess", c.LastAccess, "totalBytesAfter", total)
+		return total > sw.Budget
+	}
+	if paged, ok := sw.Registry.(interface {
+		WalkEvictionCandidates(context.Context, func(Candidate) bool) error
+	}); ok {
+		if err := paged.WalkEvictionCandidates(ctx, visit); err != nil {
+			slog.Warn("eviction: list candidates", "error", err)
+			return
+		}
+	} else {
+		WalkSorted(sw.Registry.EvictionCandidates(), visit)
 	}
 
 	if total > sw.Budget {
@@ -155,4 +186,15 @@ func (sw *Sweeper) Stats() Stats {
 		EvictionsTotal:  sw.evictionsTotal.Load(),
 		BytesFreedTotal: sw.bytesFreedTotal.Load(),
 	}
+}
+
+// WalkSorted visits an in-memory registry in least-recently-used order.
+func WalkSorted(candidates []Candidate, visit func(Candidate) bool) error {
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].LastAccess.Before(candidates[j].LastAccess) })
+	for _, c := range candidates {
+		if !visit(c) {
+			break
+		}
+	}
+	return nil
 }

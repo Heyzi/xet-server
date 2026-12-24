@@ -38,6 +38,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -48,6 +49,7 @@ import (
 	"github.com/guilt/xet-server/internal/landingpage"
 	"github.com/guilt/xet-server/internal/logging"
 	"github.com/guilt/xet-server/internal/merklehash"
+	"github.com/guilt/xet-server/internal/pgstore"
 	"github.com/guilt/xet-server/internal/proxycas"
 	"github.com/guilt/xet-server/internal/proxyhub"
 	"github.com/guilt/xet-server/internal/ratelimit"
@@ -68,7 +70,8 @@ func main() {
 	upstreamHubURL := flag.String("upstream-hub-url", "", "the real Hub base URL this proxy relays to. Falls back to $HF_URL, then "+hfclient.DefaultHubURL+", if not passed - deliberately not $HF_ENDPOINT, which a downstream `hf` CLI instead sets to point AT this proxy's own -hub-addr")
 	upstreamMirrors := flag.String("upstream-hub-mirrors", "", "comma-separated fallback Hub mirror base URLs (falls back to $HF_MIRRORS)")
 	mirrorsAllowAuth := flag.Bool("mirrors-allow-auth", false, "forward client Authorization header to fallback mirrors (enable only for trusted private mirrors)")
-	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown)")
+	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown; ignored when Postgres is enabled)")
+	postgresDSN := flag.String("postgres-dsn", "", "PostgreSQL connection string for shared multi-replica metadata mode (falls back to $DATABASE_URL)")
 	authToken := flag.String("auth-token", "None", "local bearer token (None disables auth). Prefer $XET_PROXYD_AUTH_TOKEN to keep secrets out of process listings")
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "requests per second per source IP on both ports (0 disables rate limiting)")
 	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst size per source IP for -rate-limit-rps")
@@ -123,19 +126,41 @@ func main() {
 	hubSnapshotPath := filepath.Join(*dataDir, "hubserver-snapshot.json")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	loadCAS := casSrv.Embedded.LoadSnapshot
-	if snapshotStore != nil {
-		if err := restoreSnapshots(ctx, snapshotStore, casSnapshotPath, hubSnapshotPath); err != nil {
-			log.Fatalf("restore snapshots: %v", err)
+
+	resolvedPGDSN := *postgresDSN
+	if resolvedPGDSN == "" {
+		resolvedPGDSN = os.Getenv("DATABASE_URL")
+	}
+	var (
+		pgDB       *pgstore.DB
+		pgHubStore *pgstore.HubStore
+		pgProxy    *pgstore.ProxyStore
+	)
+	if resolvedPGDSN != "" {
+		pgDB, err = pgstore.Open(ctx, resolvedPGDSN)
+		if err != nil {
+			log.Fatalf("init postgres store: %v", err)
 		}
-		loadCAS = casSrv.Embedded.LoadSnapshotStrict
+		defer pgDB.Close()
+		casSrv.Embedded.SetMetaStore(pgstore.NewCASStore(pgDB, newS3ShardStore()))
+		pgHubStore = pgstore.NewHubStore(pgDB)
+		pgProxy = pgstore.NewProxyStore(pgDB)
+		slog.Info("xet-proxyd running in postgres multi-replica mode (snapshots disabled)")
+	} else {
+		loadCAS := casSrv.Embedded.LoadSnapshot
+		if snapshotStore != nil {
+			if err := restoreSnapshots(ctx, snapshotStore, casSnapshotPath, hubSnapshotPath); err != nil {
+				log.Fatalf("restore snapshots: %v", err)
+			}
+			loadCAS = casSrv.Embedded.LoadSnapshotStrict
+		}
+		if err := loadCAS(casSnapshotPath); err != nil {
+			log.Fatalf("load CAS snapshot: %v", err)
+		}
 	}
-	if err := loadCAS(casSnapshotPath); err != nil {
-		log.Fatalf("load CAS snapshot: %v", err)
-	}
-	// A snapshot is only an index; reconcile its recorded xorb lengths (and
-	// invalidate footers/entries) against the blobs actually on disk before
-	// serving, so a stale length can never truncate a Range response.
+	// A snapshot/DB index is only an index; reconcile its recorded xorb lengths
+	// (and invalidate footers/entries) against the blobs actually in storage
+	// before serving, so a stale length can never truncate a Range response.
 	casSrv.Embedded.ReconcileXorbLengths(context.Background())
 
 	resolvedCASURL := *casURL
@@ -143,6 +168,10 @@ func main() {
 		resolvedCASURL = "http://localhost" + *addr
 	}
 	hubSrv := proxyhub.New(resolvedUpstreamHubURL, resolvedCASURL)
+	if pgHubStore != nil {
+		hubSrv.Embedded.SetMetaStore(pgHubStore)
+		hubSrv.SetStateStore(pgProxy)
+	}
 	hubSrv.CASStats = casSrv.Embedded
 	if !*noCache {
 		if err := hubSrv.EnableDownloads(xorbStore, filepath.Join(*dataDir, "downloads")); err != nil {
@@ -169,6 +198,7 @@ func main() {
 	}
 	proxyMetrics.hubStats = hubSrv.Stats
 	proxyMetrics.hubDownloadStats = hubSrv.DownloadStats
+	proxyMetrics.dedupDegradation = casSrv.Embedded.DedupDegradation
 	proxyMetrics.catalogStats = func() catalogMetrics {
 		revs := hubSrv.Embedded.ListCachedRevisions()
 		seenIndexed := make(map[string]struct{}, len(revs))
@@ -202,8 +232,10 @@ func main() {
 		return out
 	}
 
-	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
-		log.Fatalf("load Hub snapshot: %v", err)
+	if pgDB == nil {
+		if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
+			log.Fatalf("load Hub snapshot: %v", err)
+		}
 	}
 	// The snapshot persists file refs but not this proxy's separate
 	// verified-size index; rebuild it so an offline/rate-limited resolve
@@ -269,7 +301,10 @@ func main() {
 	}
 
 	targets := []snapshotTarget{{"proxycas", casSnapshotPath, casSrv.Embedded}, {"proxyhub", hubSnapshotPath, hubSrv.Embedded}}
-	loop := startSnapshotLoop(ctx, *snapshotInterval, snapshotStore, targets)
+	var loop *sync.WaitGroup
+	if pgDB == nil {
+		loop = startSnapshotLoop(ctx, *snapshotInterval, snapshotStore, targets)
+	}
 
 	if *pprofAddr != "" {
 		pprofSrv := &http.Server{
@@ -289,7 +324,11 @@ func main() {
 
 	slog.Info("xet-proxyd CAS-facing proxy listening", "addr", *addr, "dataDir", *dataDir, "noCache", *noCache)
 	casMux := http.NewServeMux()
-	casMux.HandleFunc("GET /readyz", readyHandler(ctx))
+	var readyPing readinessPinger
+	if pgDB != nil {
+		readyPing = pgDB
+	}
+	casMux.HandleFunc("GET /readyz", readyHandler(ctx, readyPing))
 	casMux.HandleFunc("GET /metrics", metricsHandler())
 	casMux.Handle("/api-docs/", http.StripPrefix("/api-docs/", apidocs.Handler()))
 	casMux.Handle("/", withLandingPage(withUpstreamCASClient(hubSrv, casSrv), landingpage.ProxyCASHandler(*addr, *hubAddr)))
@@ -327,7 +366,9 @@ func main() {
 			slog.Warn("server did not shut down cleanly within the timeout", "addr", srv.Addr, "error", err)
 		}
 	}
-	flushSnapshotsOnShutdown(loop, snapshotStore, targets)
+	if pgDB == nil {
+		flushSnapshotsOnShutdown(loop, snapshotStore, targets)
+	}
 }
 
 // withLandingPage wraps next so an exact "GET /" request is answered by

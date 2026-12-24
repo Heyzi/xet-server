@@ -39,8 +39,10 @@ func credentialFingerprint(r *http.Request) string {
 }
 
 // ttlCache[V] is reused for two different purposes in this package:
-//   - V = struct{}: repoInfoFreshness/treeFreshness/resolveFreshness only
-//     need a timestamp per key (the data itself lives in Embedded).
+//   - V = struct{}: resolveFreshness only needs a timestamp per key (the
+//     data itself lives in Embedded).
+//   - V = int64: repoInfoFreshness/treeFreshness store the revision
+//     generation the cached data was published at.
 //   - V = *hfclient.XetToken / string: xetTokenCache/casURLCache still
 //     need to hold an actual value, since xet-token responses are never
 //     ingested into Embedded (hubserver's own token minting is fake - see

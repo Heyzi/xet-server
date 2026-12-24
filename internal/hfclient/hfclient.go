@@ -288,6 +288,36 @@ func (c *Client) RepoInfo(ctx context.Context, cred auth.CredentialHelper, repoT
 	return out, err
 }
 
+// RevisionSHA resolves revision (a branch, tag or commit) to its current
+// commit SHA. It asks only for the sha field, so the response stays small
+// for repositories with many files.
+func (c *Client) RevisionSHA(ctx context.Context, cred auth.CredentialHelper, repoType, repoID, revision string) (string, error) {
+	var sha string
+	err := c.withMirrorFallback(ctx, cred, func(baseURL string, cr auth.CredentialHelper) error {
+		reqURL := baseURL + "/api/" + repoPath(repoType, repoID) + "/revision/" + url.PathEscape(revision) + "?expand=sha"
+		resp, err := c.do(ctx, cr, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return newStatusError(http.MethodGet, reqURL, resp)
+		}
+		defer resp.Body.Close()
+		var info struct {
+			SHA string `json:"sha"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+			return fmt.Errorf("decode revision sha: %w", err)
+		}
+		if info.SHA == "" {
+			return fmt.Errorf("revision %s of %s: upstream returned no commit sha", revision, repoID)
+		}
+		sha = info.SHA
+		return nil
+	})
+	return sha, err
+}
+
 // TreeEntry mirrors one element of the real Hub's tree-listing response -
 // see internal/hubserver/tree.go's treeEntry (the shim's own mirror of
 // this exact shape, confirmed against huggingface_hub's RepoFile

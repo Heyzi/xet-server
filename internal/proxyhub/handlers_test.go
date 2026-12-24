@@ -87,7 +87,7 @@ func TestPreupload_SendsFilesAndReturnsNegotiatedModes(t *testing.T) {
 func TestResolve_UsesTreeMetadataWithoutPerFileUpstreamCall(t *testing.T) {
 	resolveCalls := 0
 	xetHash := strings.Repeat("12", 32)
-	hubTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hubTS := httptest.NewServer(withRevisionSHA(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/tree/"):
 			json.NewEncoder(w).Encode([]hfclient.TreeEntry{

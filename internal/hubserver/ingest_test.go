@@ -10,6 +10,7 @@ package hubserver
 // HTTP boundary these methods sit behind.
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -205,4 +206,35 @@ func hashFromByte(b byte) merklehash.Hash {
 	}
 	h, _ := merklehash.FromRawBytes(buf[:])
 	return h
+}
+
+func TestIngestFileReplacementClearsOldMetadata(t *testing.T) {
+	s := newIngestTestServer(t)
+	s.IngestFile("model", "org/demo", "main", "file", "old", 42, hashFromByte(1))
+	s.IngestFile("model", "org/demo", "main", "file", "new", 0, merklehash.Hash{})
+	vs := s.getOrCreateRepo("model", "org/demo").getOrCreateRevision("main")
+	vs.mu.RLock()
+	defer vs.mu.RUnlock()
+	if ref := vs.files["file"]; ref == nil || ref.SHA256Hex != "new" || !ref.XetHash.IsZero() || ref.Size != 0 {
+		t.Fatalf("unexpected replacement metadata: %+v", ref)
+	}
+}
+
+func TestPublishWithoutCommitDoesNotAddFiles(t *testing.T) {
+	s := New("http://cas", nil)
+	ctx := context.Background()
+	gen, err := s.PublishRevision(ctx, "model", "o/m", "main", RevisionObservation{CommitOID: "c1", BaseGeneration: AnyGeneration, Files: []FileRef{{Path: "p", Size: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.PublishRevision(ctx, "model", "o/m", "main", RevisionObservation{BaseGeneration: AnyGeneration, Files: []FileRef{{Path: "q", Size: 99}, {Path: "p", SHA256Hex: "sha"}}})
+	if err != nil || after != gen {
+		t.Fatal(after, err)
+	}
+	if s.HasFile("model", "o/m", "main", "q") {
+		t.Fatal("observation without a commit added a file")
+	}
+	if !s.HasFile("model", "o/m", "main", "p") {
+		t.Fatal("p missing")
+	}
 }

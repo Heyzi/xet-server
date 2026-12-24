@@ -90,11 +90,12 @@ type Server struct {
 	fileReconMu sync.RWMutex
 	fileRecon   map[merklehash.Hash][]shardformat.FileDataSequenceEntry
 
-	xorbMu         sync.RWMutex
-	xorbFooters    map[merklehash.Hash]xorbformat.FooterV1
-	xorbRawLength  map[merklehash.Hash]int64
-	xorbLastAccess map[merklehash.Hash]time.Time
-	xorbInFlight   map[merklehash.Hash]int
+	xorbMu             sync.RWMutex
+	xorbFooters        map[merklehash.Hash]xorbformat.FooterV1
+	xorbRawLength      map[merklehash.Hash]int64
+	xorbLastAccess     map[merklehash.Hash]time.Time
+	xorbInFlight       map[merklehash.Hash]int
+	xorbRefreshPending bool // guarded by xorbMu
 
 	sha256Mu    sync.RWMutex
 	sha256ToXet map[string]merklehash.Hash // hex SHA-256 -> Xet/Merkle file hash
@@ -175,8 +176,16 @@ type Server struct {
 	// dirty/savedGen track whether any persistable index mutated since
 	// the last successful Snapshot so periodic checkpoints can skip
 	// expensive json.Marshal + disk I/O when nothing changed.
+	dedupDegraded atomic.Uint64
+	dedupCorrupt  atomic.Uint64
+
 	dirty    atomic.Uint64
 	savedGen atomic.Uint64
+
+	// meta, when non-nil (SetMetaStore), backs every index in PostgreSQL
+	// instead of local in-memory maps + snapshot files so multiple
+	// replicas share live state.
+	meta MetaStore
 }
 
 func (s *Server) markDirty() { s.dirty.Add(1) }
@@ -208,6 +217,14 @@ func New(xorbs storage.Store) *Server {
 // knows about, excluding any with a fetch currently in progress. Called
 // by eviction.Sweeper on its own poll interval, not a request hot path.
 func (s *Server) EvictionCandidates() []eviction.Candidate {
+	if s.meta != nil {
+		var candidates []eviction.Candidate
+		if err := s.WalkEvictionCandidates(context.Background(), func(c eviction.Candidate) bool { candidates = append(candidates, c); return true }); err != nil {
+			slog.Warn("list eviction candidates", "error", err)
+			return nil
+		}
+		return candidates
+	}
 	s.xorbMu.RLock()
 	defer s.xorbMu.RUnlock()
 	candidates := make([]eviction.Candidate, 0, len(s.xorbRawLength))
@@ -235,6 +252,16 @@ func (s *Server) ForgetKey(key string) {
 	hash, err := merklehash.FromHex(key)
 	if err != nil {
 		slog.Warn("eviction: ForgetKey given an unparseable key", "key", key, "error", err)
+		return
+	}
+	if s.meta != nil {
+		if err := s.meta.DeleteXorbMeta(context.Background(), hash); err != nil {
+			slog.Warn("eviction: delete xorb meta failed", "key", key, "error", err)
+		}
+		s.xorbMu.Lock()
+		delete(s.xorbLastAccess, hash)
+		delete(s.xorbInFlight, hash)
+		s.xorbMu.Unlock()
 		return
 	}
 	s.xorbMu.Lock()
@@ -376,6 +403,14 @@ func (s *Server) handleStorageStats(w http.ResponseWriter, r *http.Request) {
 // commit API's plain-SHA-256 file identity to the Xet hash the CAS layer
 // indexes reconstructions under.
 func (s *Server) XetHashForSHA256(sha256Hex string) (merklehash.Hash, bool) {
+	if s.meta != nil {
+		h, ok, err := s.meta.GetSHA256ToXet(context.Background(), sha256Hex)
+		if err != nil {
+			slog.Warn("casserver: lookup sha256_to_xet failed", "sha256", sha256Hex, "error", err)
+			return merklehash.Hash{}, false
+		}
+		return h, ok
+	}
 	s.sha256Mu.RLock()
 	h, ok := s.sha256ToXet[sha256Hex]
 	s.sha256Mu.RUnlock()
@@ -391,9 +426,20 @@ func (s *Server) XetHashForSHA256(sha256Hex string) (merklehash.Hash, bool) {
 // FileSize returns the total unpacked size of a file known to this
 // server's reconstruction index, or false if fileHash is unknown.
 func (s *Server) FileSize(fileHash merklehash.Hash) (int64, bool) {
-	s.fileReconMu.RLock()
-	entries, ok := s.fileRecon[fileHash]
-	s.fileReconMu.RUnlock()
+	var entries []shardformat.FileDataSequenceEntry
+	var ok bool
+	if s.meta != nil {
+		var err error
+		entries, ok, err = s.meta.GetFileRecon(context.Background(), fileHash)
+		if err != nil {
+			slog.Warn("casserver: lookup file_recon for size failed", "fileHash", fileHash.Hex(), "error", err)
+			return 0, false
+		}
+	} else {
+		s.fileReconMu.RLock()
+		entries, ok = s.fileRecon[fileHash]
+		s.fileReconMu.RUnlock()
+	}
 	if !ok {
 		return 0, false
 	}

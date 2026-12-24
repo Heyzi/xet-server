@@ -1,6 +1,8 @@
 package hubserver
 
 import (
+	"context"
+	"log/slog"
 	"sort"
 
 	"github.com/guilt/xet-server/internal/merklehash"
@@ -15,18 +17,49 @@ type CachedFile struct {
 // CachedRevision summarizes public metadata for one cached repo revision.
 // It never includes tokens, credentials, or lock owner details.
 type CachedRevision struct {
-	RepoType  string
-	RepoID    string
-	Revision  string
-	FileCount int
-	TotalSize int64
-	SizeKnown bool
-	Files     []CachedFile
+	RepoType    string
+	RepoID      string
+	Revision    string
+	FileCount   int
+	TotalSize   int64
+	SizeKnown   bool
+	Files       []CachedFile
+	CachedFiles int
+	CachedBytes int64
 }
 
 // ListCachedRevisions returns a snapshot of all cached repo/revision metadata
 // (including entries restored from a snapshot), sorted by RepoID then Revision.
 func (s *Server) ListCachedRevisions() []CachedRevision {
+	if s.meta != nil {
+		var out []CachedRevision
+		err := s.meta.ForEachCachedRevision(context.Background(), func(repoType, repoID, revision string, xetHashes []merklehash.Hash, sizes []int64) {
+			files := make([]CachedFile, len(sizes))
+			var totalSize int64
+			var sizeKnown bool
+			for i := range sizes {
+				files[i] = CachedFile{XetHash: xetHashes[i], Size: sizes[i]}
+				if sizes[i] > 0 {
+					totalSize += sizes[i]
+					sizeKnown = true
+				}
+			}
+			out = append(out, CachedRevision{
+				RepoType:  repoType,
+				RepoID:    repoID,
+				Revision:  revision,
+				FileCount: len(sizes),
+				TotalSize: totalSize,
+				SizeKnown: sizeKnown,
+				Files:     files,
+			})
+		})
+		if err != nil {
+			slog.Warn("hubserver: list cached revisions failed", "error", err)
+			return nil
+		}
+		return out
+	}
 	s.mu.RLock()
 	keys := make([]repoKey, 0, len(s.repos))
 	states := make([]*repoState, 0, len(s.repos))
@@ -86,4 +119,12 @@ func (s *Server) ListCachedRevisions() []CachedRevision {
 		return out[i].RepoType < out[j].RepoType
 	})
 	return out
+}
+
+// RevisionStats avoids materializing individual paths for the shared catalog.
+func (s *Server) RevisionStats(ctx context.Context) ([]CachedRevision, error) {
+	if s.meta != nil {
+		return s.meta.RevisionStats(ctx)
+	}
+	return s.ListCachedRevisions(), nil
 }

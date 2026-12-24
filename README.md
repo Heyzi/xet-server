@@ -621,6 +621,13 @@ Data API store chunk/xorb bytes through:
   plus `XET_TEST_S3_*` env vars to run its tests against a real MinIO
   instance.
 
+## Shared PostgreSQL metadata
+
+Both servers accept `-postgres-dsn` or `DATABASE_URL`. Replicas need shared
+blob storage. PostgreSQL mode disables snapshots and standalone GC.
+Read the [upgrade procedure](docs/ARCHITECTURE.md#schema-upgrades) before
+starting against an existing database.
+
 ## Storage auto-pruning, upload rate limiting, dedup verification, and persistence
 
 All off/on-defaults below; opt in or tune via `xetd` flags:
