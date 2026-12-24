@@ -451,12 +451,15 @@ huggingface.co just as much as a write does, so both need the same
 protection. One shared limiter covers both ports, so a client can't double
 its effective budget by splitting requests across them.
 
-`-snapshot-interval` (default `1m`) persists the CAS xorb/file index and
-the Hub repo/revision/file/resolve metadata to `-data` - using the
-**exact same filenames** `xetd` itself reads and writes
-(`casserver-snapshot.json`/`hubserver-snapshot.json`), which is what makes
-the handoff below work at all. Upstream credentials and xet access tokens
-are deliberately **not** persisted. For a read-only offline handoff with a
+The proxy saves CAS and Hub metadata to `casserver-snapshot.json` and
+`hubserver-snapshot.json` in `-data`. Both files are compatible with `xetd`.
+Snapshots exclude upstream credentials and Xet access tokens.
+
+`-snapshot-interval` defaults to `1m` locally and `15s` with `S3_BUCKET`.
+The proxy skips repeat uploads of unchanged snapshots within a run.
+Set the interval to `0` to save only on graceful shutdown.
+
+For a read-only offline handoff with a
 large index, start the handed-off `xetd` with `-snapshot-interval 0` so it
 does not rewrite a multi-GB snapshot every minute.
 

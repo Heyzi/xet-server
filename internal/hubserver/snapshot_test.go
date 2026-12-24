@@ -5,6 +5,7 @@ package hubserver
 // original, across multiple repos and revisions.
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,5 +149,29 @@ func TestSnapshot_EmptyServerRoundTrips(t *testing.T) {
 	restored := New("http://localhost:9999", newFakeCAS())
 	if err := restored.LoadSnapshot(path); err != nil {
 		t.Fatalf("LoadSnapshot() on an empty snapshot error = %v", err)
+	}
+}
+
+func TestSnapshotStableRepoOrder(t *testing.T) {
+	s := New("", newFakeCAS())
+	for _, id := range []string{"z", "b", "a", "c"} {
+		s.getOrCreateRepo("model", id)
+	}
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	if err := s.Snapshot(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"a", "b", "c", "z"} {
+		if snap.Repos[i].RepoID != id {
+			t.Fatalf("unexpected order: %v", snap.Repos)
+		}
 	}
 }

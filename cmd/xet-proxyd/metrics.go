@@ -1,13 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
 	"runtime"
-	"strings"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,7 @@ import (
 	"github.com/guilt/xet-server/internal/storage/s3store"
 )
 
-var durationBuckets = []float64{
+var durationBuckets = [...]float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120,
 }
 
@@ -30,33 +31,14 @@ type portMetrics struct {
 	// statusClassIdx: 0=2xx, 1=3xx, 2=4xx, 3=5xx
 	requests [6][4]atomic.Uint64
 
-	histBuckets []atomic.Uint64 // len == len(durationBuckets)+1 (+Inf)
-	histCount   atomic.Uint64
-	histSumBits atomic.Uint64 // math.Float64bits
+	histBuckets [len(durationBuckets) + 1]atomic.Uint64
+	histNanos   atomic.Int64
 }
 
-func newPortMetrics(name string) *portMetrics {
-	return &portMetrics{
-		name:        name,
-		histBuckets: make([]atomic.Uint64, len(durationBuckets)+1),
-	}
-}
-
-func (p *portMetrics) addDuration(sec float64) {
-	p.histCount.Add(1)
-	for {
-		old := p.histSumBits.Load()
-		next := math.Float64bits(math.Float64frombits(old) + sec)
-		if p.histSumBits.CompareAndSwap(old, next) {
-			break
-		}
-	}
-	for i, bound := range durationBuckets {
-		if sec <= bound {
-			p.histBuckets[i].Add(1)
-		}
-	}
-	p.histBuckets[len(durationBuckets)].Add(1)
+func (p *portMetrics) addDuration(d time.Duration) {
+	i := sort.SearchFloat64s(durationBuckets[:], d.Seconds())
+	p.histBuckets[i].Add(1)
+	p.histNanos.Add(d.Nanoseconds())
 }
 
 func methodIndex(method string) int {
@@ -114,8 +96,8 @@ var proxyMetrics = newMetricsState()
 func newMetricsState() *metricsState {
 	m := &metricsState{
 		startTime:   time.Now(),
-		cas:         newPortMetrics("cas"),
-		hub:         newPortMetrics("hub"),
+		cas:         &portMetrics{name: "cas"},
+		hub:         &portMetrics{name: "hub"},
 		snapTargets: make(map[string]*snapshotTargetMetrics),
 	}
 	m.snapshotCycleOK.Store(true)
@@ -202,10 +184,12 @@ func instrumentHandler(port string, next http.Handler) http.Handler {
 		defer pm.inFlight.Add(-1)
 
 		start := time.Now()
+		slog.Debug("request received", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
 		mw := &metricsResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(mw, r)
 
-		dur := time.Since(start).Seconds()
+		dur := time.Since(start)
+		slog.Debug("request completed", "method", r.Method, "path", r.URL.Path, "status", mw.status, "duration", dur)
 		pm.addDuration(dur)
 		pm.bytes.Add(mw.bytes)
 		if mw.status >= 400 {
@@ -272,7 +256,7 @@ func pollBucketUsage(ctx context.Context, xorbs, snaps *s3store.Store) {
 
 func metricsHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var b strings.Builder
+		var b bytes.Buffer
 		b.Grow(4096)
 
 		now := time.Now()
@@ -320,12 +304,15 @@ func metricsHandler() http.HandlerFunc {
 		}
 		fmt.Fprintf(&b, "# HELP xet_proxy_http_request_duration_seconds HTTP request latency histogram.\n# TYPE xet_proxy_http_request_duration_seconds histogram\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
+			var count uint64
 			for i, bound := range durationBuckets {
-				fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"%g\"} %d\n", pm.name, bound, pm.histBuckets[i].Load())
+				count += pm.histBuckets[i].Load()
+				fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"%g\"} %d\n", pm.name, bound, count)
 			}
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"+Inf\"} %d\n", pm.name, pm.histBuckets[len(durationBuckets)].Load())
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_sum{port=%q} %.6f\n", pm.name, math.Float64frombits(pm.histSumBits.Load()))
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, pm.histCount.Load())
+			count += pm.histBuckets[len(durationBuckets)].Load()
+			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"+Inf\"} %d\n", pm.name, count)
+			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_sum{port=%q} %.6f\n", pm.name, time.Duration(pm.histNanos.Load()).Seconds())
+			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, count)
 		}
 
 		// Snapshots
@@ -375,6 +362,6 @@ func metricsHandler() http.HandlerFunc {
 		fmt.Fprintf(&b, "# HELP go_gc_pause_seconds_sum Total GC pause duration in seconds.\n# TYPE go_gc_pause_seconds_sum counter\ngo_gc_pause_seconds_sum %.6f\n", float64(ms.PauseTotalNs)/1e9)
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = w.Write([]byte(b.String()))
+		_, _ = w.Write(b.Bytes())
 	}
 }

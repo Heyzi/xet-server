@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -58,16 +59,19 @@ func main() {
 	hubAddr := flag.String("hub-addr", "", "listen address for the Hub-facing proxy (empty = disabled)")
 	casURL := flag.String("cas-url", "", "externally-reachable CAS base URL to hand out from the Hub-facing proxy's xet-token responses (defaults to http://localhost<addr>)")
 	dataDir := flag.String("data", "./xet-data", "directory for the local xorb cache and this proxy's own persisted xorb-size index")
-	noCache := flag.Bool("no-cache", false, "disable all local caching on both ports: every request is relayed live to the real upstream with no local storage read/write and no offline fallback. Caching is enabled by default (false) - this flag is a pure-relay escape hatch, not the normal mode, since caching for offline resilience is this program's whole reason to exist")
-	cacheTTL := flag.Duration("cache-ttl", -1, "how long a cached Hub metadata response (repo-info, tree, xet-token, resolve) is served without attempting an upstream refresh first. -1 (the default) disables this freshness window: every request still tries the real Hub first, falling back to the last cached value only if that attempt fails. Does not affect the CAS byte cache, which is content-addressed and never goes stale by definition")
-	metadataCallTimeout := flag.Duration("metadata-call-timeout", 30*time.Second, "how long a single repo-info/resolve/xet-token upstream call may take before this proxy gives up and falls back to its last cached value (regardless of age) instead of waiting - these are always small, fixed-shape responses that should never legitimately take long. 0 disables this bound entirely, relying only on the calling request's own context and this proxy's HTTP transport-level connect/response-header timeouts. Does not apply to tree listing, which can legitimately span many pages for a large repo")
+	noCache := flag.Bool("no-cache", false, "relay all requests upstream without caching or offline fallback")
+	cacheTTL := flag.Duration("cache-ttl", -1, "Hub metadata freshness window (-1 tries upstream first, then cached data)")
+	metadataCallTimeout := flag.Duration("metadata-call-timeout", 30*time.Second, "upstream timeout before cache fallback for repo-info, resolve and xet-token (0 disables timeout)")
 	upstreamHubURL := flag.String("upstream-hub-url", "", "the real Hub base URL this proxy relays to. Falls back to $HF_URL, then "+hfclient.DefaultHubURL+", if not passed - deliberately not $HF_ENDPOINT, which a downstream `hf` CLI instead sets to point AT this proxy's own -hub-addr")
-	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "how often to persist both proxies' in-memory indices (the CAS-facing proxy's xorb index; the Hub-facing proxy's repo/revision/file/resolve metadata) to -data as a durable checkpoint (0 disables periodic snapshotting; a final snapshot is still taken on graceful shutdown). Upstream credentials and xet access tokens are never written to disk - the token cache and 401-heal index are process-memory only. Without this, a restart while huggingface.co is unreachable would lose everything cached so far and have to relearn it from upstream (or fail outright, if upstream really is unreachable) instead of serving it straight from local storage")
-	authToken := flag.String("auth-token", "None", "shared bearer token required to talk to THIS proxy itself (read/write scope per endpoint on both ports) - distinct from the upstream credential, which is always whatever token the caller presents, forwarded to the real Hub/CAS unchanged (pure passthrough; see internal/hfclient's package doc comment). \"None\" (the default) disables local auth enforcement entirely. Falls back to $XET_PROXYD_AUTH_TOKEN if not passed; prefer an environment variable over this flag on any shared/multi-user machine, since flags are visible to other local users via `ps` and end up in shell history")
-	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "if > 0, cap sustained requests per source IP to this many requests/second, on BOTH ports and every route (not just uploads, unlike cmd/xetd's own -rate-limit-rps: a read that misses this proxy's cache costs a real outbound call to huggingface.co just as much as a write does). Burst allowance via -rate-limit-burst")
-	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst allowance for -rate-limit-rps - how many requests a source IP can make immediately before the per-second rate applies")
+	defaultInterval := time.Minute
+	if strings.TrimSpace(os.Getenv("S3_BUCKET")) != "" {
+		defaultInterval = 15 * time.Second
+	}
+	snapshotInterval := flag.Duration("snapshot-interval", defaultInterval, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown)")
+	authToken := flag.String("auth-token", "None", "local bearer token (None disables auth). Prefer $XET_PROXYD_AUTH_TOKEN to keep secrets out of process listings")
+	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "requests per second per source IP on both ports (0 disables rate limiting)")
+	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst size per source IP for -rate-limit-rps")
 	flag.Parse()
-	*snapshotInterval = resolveSnapshotInterval(*snapshotInterval)
 
 	if os.Getenv("DEBUG") != "" {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
@@ -178,7 +182,7 @@ func main() {
 
 		hubHTTPServer = &http.Server{
 			Addr:    *hubAddr,
-			Handler: instrumentHandler("hub", logRequests(hubMux)),
+			Handler: instrumentHandler("hub", hubMux),
 			// ReadHeaderTimeout/IdleTimeout bound how long a slow or
 			// hostile client can hold a connection open before sending
 			// a complete request - deliberately no blanket
@@ -214,7 +218,7 @@ func main() {
 	casMux.Handle("/", withLandingPage(withUpstreamCASClient(hubSrv, casSrv), landingpage.ProxyCASHandler(*addr, *hubAddr)))
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           instrumentHandler("cas", logRequests(casMux)),
+		Handler:           instrumentHandler("cas", casMux),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -339,49 +343,4 @@ type snapshotTarget struct {
 	name string
 	path string
 	snapshotter
-}
-
-// runSnapshotLoop periodically snapshots every target until ctx is
-// canceled (at which point main takes one last snapshot itself before
-// exiting). A failed periodic snapshot is logged but never aborts the
-// loop or the process - mirrors cmd/xetd's own runSnapshotLoop.
-func runSnapshotLoop(ctx context.Context, interval time.Duration, targets []snapshotTarget) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			for _, target := range targets {
-				if err := target.Snapshot(target.path); err != nil {
-					slog.Error("periodic snapshot failed", "server", target.name, "error", err)
-				}
-			}
-		}
-	}
-}
-
-// logRequests wraps a handler to log every request at debug level -
-// identical to cmd/xetd's own logRequests, duplicated rather than
-// shared since neither binary imports the other and this is a handful
-// of lines.
-func logRequests(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		slog.Debug("request received", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
-		sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
-		next.ServeHTTP(sw, r)
-		slog.Debug("request completed", "method", r.Method, "path", r.URL.Path, "status", sw.status, "duration", time.Since(start))
-	})
-}
-
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *statusWriter) WriteHeader(status int) {
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
 }

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/guilt/xet-server/internal/merklehash"
 )
@@ -122,6 +123,14 @@ func (s *Server) Snapshot(path string) error {
 		snap.Repos = append(snap.Repos, repoSnap)
 	}
 
+	// Stable JSON lets the proxy skip unchanged S3 uploads.
+	sort.Slice(snap.Repos, func(i, j int) bool {
+		a, b := snap.Repos[i], snap.Repos[j]
+		if a.RepoType != b.RepoType {
+			return a.RepoType < b.RepoType
+		}
+		return a.RepoID < b.RepoID
+	})
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return fmt.Errorf("hubserver: marshal snapshot: %w", err)

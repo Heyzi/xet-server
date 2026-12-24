@@ -57,3 +57,17 @@ func TestMetricsHandlerAndInstrumentation(t *testing.T) {
 		}
 	}
 }
+
+func TestCumulativeDurationBuckets(t *testing.T) {
+	proxyMetrics = newMetricsState()
+	for _, d := range []time.Duration{5 * time.Millisecond, 6 * time.Millisecond, 121 * time.Second} {
+		proxyMetrics.cas.addDuration(d)
+	}
+	w := httptest.NewRecorder()
+	metricsHandler()(w, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{`bucket{port="cas",le="0.005"} 1`, `bucket{port="cas",le="0.01"} 2`, `bucket{port="cas",le="+Inf"} 3`, `count{port="cas"} 3`, `sum{port="cas"} 121.011000`} {
+		if !strings.Contains(w.Body.String(), "xet_proxy_http_request_duration_seconds_"+want+"\n") {
+			t.Errorf("missing %s", want)
+		}
+	}
+}

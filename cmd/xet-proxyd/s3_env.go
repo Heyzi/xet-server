@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -22,22 +21,6 @@ import (
 	"github.com/guilt/xet-server/internal/storage/fsstore"
 	"github.com/guilt/xet-server/internal/storage/s3store"
 )
-
-func resolveSnapshotInterval(flagVal time.Duration) time.Duration {
-	if strings.TrimSpace(os.Getenv("S3_BUCKET")) == "" {
-		return flagVal
-	}
-	explicit := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "snapshot-interval" {
-			explicit = true
-		}
-	})
-	if explicit {
-		return flagVal
-	}
-	return 15 * time.Second
-}
 
 func readyHandler(ctx context.Context) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -131,11 +114,7 @@ func newXorbStore(dataDir string) (storage.Store, *s3store.Store, error) {
 	}
 	snapPrefix := strings.TrimSpace(os.Getenv("S3_SNAPSHOT_PREFIX"))
 	if snapPrefix == "" {
-		if prefix == "" {
-			snapPrefix = "snapshots/"
-		} else {
-			snapPrefix = prefix + "snapshots/"
-		}
+		snapPrefix = prefix + "snapshots/"
 	} else if !strings.HasSuffix(snapPrefix, "/") {
 		snapPrefix += "/"
 	}
