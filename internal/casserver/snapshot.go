@@ -174,6 +174,15 @@ func (s *Server) Snapshot(path string) error {
 // failure is returned so the caller can decide whether to start fresh or
 // abort startup.
 func (s *Server) LoadSnapshot(path string) error {
+	return s.loadSnapshot(path, false)
+}
+
+// LoadSnapshotStrict prevents overwriting incompatible remote snapshots.
+func (s *Server) LoadSnapshotStrict(path string) error {
+	return s.loadSnapshot(path, true)
+}
+
+func (s *Server) loadSnapshot(path string, strict bool) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -196,6 +205,9 @@ func (s *Server) LoadSnapshot(path string) error {
 		return fmt.Errorf("casserver: parse snapshot version: %w", err)
 	}
 	if versionOnly.Version != snapshotVersion {
+		if strict {
+			return fmt.Errorf("unsupported CAS snapshot version %d", versionOnly.Version)
+		}
 		slog.Warn("casserver: snapshot version mismatch; starting fresh (xorbs on disk remain, indices will rebuild on next upload)",
 			"snapshotVersion", versionOnly.Version, "expectedVersion", snapshotVersion, "path", path)
 		return nil
