@@ -111,8 +111,11 @@ const DefaultHubURL = "https://huggingface.co"
 // defaults to DefaultHubURL; there is deliberately no CASBaseURL field -
 // see the package doc comment for why that's discovered per-call instead.
 type Client struct {
-	HubBaseURL string
-	HTTP       *http.Client
+	HubBaseURL       string
+	HTTP             *http.Client
+	Mirrors          []string
+	MirrorsAllowAuth bool
+	OnMirrorFallback func(mirror string)
 }
 
 // New returns a Client targeting hubBaseURL (DefaultHubURL if empty).
@@ -261,20 +264,25 @@ type RepoSibling struct {
 // (404 with X-Error-Code: RevisionNotFound for an unknown revision) on
 // failure.
 func (c *Client) RepoInfo(ctx context.Context, cred auth.CredentialHelper, repoType, repoID, revision string) (*RepoInfo, error) {
-	reqURL := c.HubBaseURL + "/api/" + repoPath(repoType, repoID) + "/revision/" + url.PathEscape(revision)
-	resp, err := c.do(ctx, cred, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, newStatusError(http.MethodGet, reqURL, resp)
-	}
-	defer resp.Body.Close()
-	var info RepoInfo
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
-		return nil, fmt.Errorf("decode repo info: %w", err)
-	}
-	return &info, nil
+	var out *RepoInfo
+	err := c.withMirrorFallback(ctx, cred, func(baseURL string, cr auth.CredentialHelper) error {
+		reqURL := baseURL + "/api/" + repoPath(repoType, repoID) + "/revision/" + url.PathEscape(revision)
+		resp, err := c.do(ctx, cr, http.MethodGet, reqURL, nil)
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return newStatusError(http.MethodGet, reqURL, resp)
+		}
+		defer resp.Body.Close()
+		var info RepoInfo
+		if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+			return fmt.Errorf("decode repo info: %w", err)
+		}
+		out = &info
+		return nil
+	})
+	return out, err
 }
 
 // TreeEntry mirrors one element of the real Hub's tree-listing response -
@@ -295,27 +303,32 @@ type TreeEntry struct {
 // follows every page before returning, matching huggingface_hub's own
 // paginate() helper (see internal/hubserver/tree.go's doc comment).
 func (c *Client) ListTree(ctx context.Context, cred auth.CredentialHelper, repoType, repoID, revision string) ([]TreeEntry, error) {
-	reqURL := c.HubBaseURL + "/api/" + repoPath(repoType, repoID) + "/tree/" + url.PathEscape(revision) + "?recursive=true"
-	var entries []TreeEntry
-	for reqURL != "" {
-		resp, err := c.do(ctx, cred, http.MethodGet, reqURL, nil)
-		if err != nil {
-			return nil, err
+	var out []TreeEntry
+	err := c.withMirrorFallback(ctx, cred, func(baseURL string, cr auth.CredentialHelper) error {
+		reqURL := baseURL + "/api/" + repoPath(repoType, repoID) + "/tree/" + url.PathEscape(revision) + "?recursive=true"
+		var entries []TreeEntry
+		for reqURL != "" {
+			resp, err := c.do(ctx, cr, http.MethodGet, reqURL, nil)
+			if err != nil {
+				return err
+			}
+			if resp.StatusCode != http.StatusOK {
+				return newStatusError(http.MethodGet, reqURL, resp)
+			}
+			var page []TreeEntry
+			decodeErr := json.NewDecoder(resp.Body).Decode(&page)
+			next := nextPageURL(resp)
+			resp.Body.Close()
+			if decodeErr != nil {
+				return fmt.Errorf("decode tree page: %w", decodeErr)
+			}
+			entries = append(entries, page...)
+			reqURL = next
 		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, newStatusError(http.MethodGet, reqURL, resp)
-		}
-		var page []TreeEntry
-		decodeErr := json.NewDecoder(resp.Body).Decode(&page)
-		next := nextPageURL(resp)
-		resp.Body.Close()
-		if decodeErr != nil {
-			return nil, fmt.Errorf("decode tree page: %w", decodeErr)
-		}
-		entries = append(entries, page...)
-		reqURL = next
-	}
-	return entries, nil
+		out = entries
+		return nil
+	})
+	return out, err
 }
 
 // nextPageURL extracts the "next" relation from a GitHub-style Link
@@ -412,28 +425,33 @@ type ResolveInfo struct {
 // of that name - which is exactly what broke `hf download
 // bigcode/the-stack-v2 --repo-type dataset` through this proxy.
 func (c *Client) Resolve(ctx context.Context, cred auth.CredentialHelper, repoType, repoID, revision, filename string) (*ResolveInfo, error) {
-	reqURL := c.HubBaseURL + "/" + resolveURLPrefix(repoType) + repoID + "/resolve/" + url.PathEscape(revision) + "/" + filename
-	resp, err := c.doResolve(ctx, cred, http.MethodHead, reqURL)
-	if err != nil {
-		return nil, err
-	}
-	// A Xet file's resolve HEAD is answered with a 302 (cross-origin
-	// redirect to the CDN) whose headers carry the Xet metadata; a plain
-	// file's same-origin redirect is followed to a 200. Either way the
-	// metadata is on the response headers, so any 2xx/3xx is success -
-	// mirroring huggingface_hub, whose raise_for_status only rejects 4xx/5xx.
-	if resp.StatusCode >= 400 {
-		return nil, newStatusError(http.MethodHead, reqURL, resp)
-	}
-	defer resp.Body.Close()
-	size, _ := parseInt64(resp.Header.Get("X-Linked-Size"))
-	return &ResolveInfo{
-		XetHash:         resp.Header.Get("X-Xet-Hash"),
-		LinkedSize:      size,
-		ETag:            resp.Header.Get("ETag"),
-		RepoCommit:      resp.Header.Get("X-Repo-Commit"),
-		XetRefreshRoute: resp.Header.Get("X-Xet-Refresh-Route"),
-	}, nil
+	var out *ResolveInfo
+	err := c.withMirrorFallback(ctx, cred, func(baseURL string, cr auth.CredentialHelper) error {
+		reqURL := baseURL + "/" + resolveURLPrefix(repoType) + repoID + "/resolve/" + url.PathEscape(revision) + "/" + filename
+		resp, err := c.doResolve(ctx, cr, http.MethodHead, reqURL)
+		if err != nil {
+			return err
+		}
+		// A Xet file's resolve HEAD is answered with a 302 (cross-origin
+		// redirect to the CDN) whose headers carry the Xet metadata; a plain
+		// file's same-origin redirect is followed to a 200. Either way the
+		// metadata is on the response headers, so any 2xx/3xx is success -
+		// mirroring huggingface_hub, whose raise_for_status only rejects 4xx/5xx.
+		if resp.StatusCode >= 400 {
+			return newStatusError(http.MethodHead, reqURL, resp)
+		}
+		defer resp.Body.Close()
+		size, _ := parseInt64(resp.Header.Get("X-Linked-Size"))
+		out = &ResolveInfo{
+			XetHash:         resp.Header.Get("X-Xet-Hash"),
+			LinkedSize:      size,
+			ETag:            resp.Header.Get("ETag"),
+			RepoCommit:      resp.Header.Get("X-Repo-Commit"),
+			XetRefreshRoute: resp.Header.Get("X-Xet-Refresh-Route"),
+		}
+		return nil
+	})
+	return out, err
 }
 
 // resolveURLPrefix returns the path prefix the real Hub's resolve (and

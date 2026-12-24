@@ -46,6 +46,7 @@ import (
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
 	"github.com/guilt/xet-server/internal/landingpage"
+	"github.com/guilt/xet-server/internal/logging"
 	"github.com/guilt/xet-server/internal/proxycas"
 	"github.com/guilt/xet-server/internal/proxyhub"
 	"github.com/guilt/xet-server/internal/ratelimit"
@@ -64,6 +65,8 @@ func main() {
 	cacheTTL := flag.Duration("cache-ttl", -1, "Hub metadata freshness window (-1 tries upstream first, then cached data)")
 	metadataCallTimeout := flag.Duration("metadata-call-timeout", 30*time.Second, "upstream timeout before cache fallback for repo-info, resolve and xet-token (0 disables timeout)")
 	upstreamHubURL := flag.String("upstream-hub-url", "", "the real Hub base URL this proxy relays to. Falls back to $HF_URL, then "+hfclient.DefaultHubURL+", if not passed - deliberately not $HF_ENDPOINT, which a downstream `hf` CLI instead sets to point AT this proxy's own -hub-addr")
+	upstreamMirrors := flag.String("upstream-hub-mirrors", "", "comma-separated fallback Hub mirror base URLs (falls back to $HF_MIRRORS)")
+	mirrorsAllowAuth := flag.Bool("mirrors-allow-auth", false, "forward client Authorization header to fallback mirrors (enable only for trusted private mirrors)")
 	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown)")
 	authToken := flag.String("auth-token", "None", "local bearer token (None disables auth). Prefer $XET_PROXYD_AUTH_TOKEN to keep secrets out of process listings")
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "requests per second per source IP on both ports (0 disables rate limiting)")
@@ -72,9 +75,11 @@ func main() {
 	pprofAddr := flag.String("pprof-addr", "", "optional listen address for net/http/pprof (e.g. 127.0.0.1:6060; empty = disabled)")
 	flag.Parse()
 
-	if os.Getenv("DEBUG") != "" {
-		slog.SetLogLoggerLevel(slog.LevelDebug)
+	flushLogs, err := logging.Setup()
+	if err != nil {
+		log.Fatalf("init logger: %v", err)
 	}
+	defer flushLogs()
 
 	resolvedUpstreamHubURL := resolveUpstreamHubURL(*upstreamHubURL)
 	resolvedAuthToken := resolveAuthToken(*authToken)
@@ -147,6 +152,19 @@ func main() {
 	hubSrv.CacheTTL = *cacheTTL
 	hubSrv.MetadataCallTimeout = *metadataCallTimeout
 	hubSrv.UpstreamObserver = proxyMetrics.recordUpstream
+	rawMirrors := *upstreamMirrors
+	if rawMirrors == "" {
+		rawMirrors = os.Getenv("HF_MIRRORS")
+	}
+	if mirrors := hfclient.ParseMirrors(rawMirrors); len(mirrors) > 0 {
+		hubSrv.Hub.Mirrors = mirrors
+		hubSrv.Hub.MirrorsAllowAuth = *mirrorsAllowAuth
+		hubSrv.Hub.OnMirrorFallback = func(mirror string) {
+			proxyMetrics.recordMirrorFallback(mirror)
+			slog.Warn("falling back to Hub mirror", "mirror", mirror)
+		}
+		slog.Info("Hub fallback mirrors configured", "mirrors", mirrors, "allowAuth", *mirrorsAllowAuth)
+	}
 	proxyMetrics.hubStats = hubSrv.Stats
 	proxyMetrics.hubDownloadStats = hubSrv.DownloadStats
 	proxyMetrics.hubCatalogStats = func() (int, int, int64) {

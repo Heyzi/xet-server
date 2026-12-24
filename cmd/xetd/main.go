@@ -29,6 +29,7 @@ import (
 	"github.com/guilt/xet-server/internal/eviction"
 	"github.com/guilt/xet-server/internal/hubserver"
 	"github.com/guilt/xet-server/internal/landingpage"
+	"github.com/guilt/xet-server/internal/logging"
 	"github.com/guilt/xet-server/internal/ratelimit"
 	"github.com/guilt/xet-server/internal/routing"
 	"github.com/guilt/xet-server/internal/storage"
@@ -60,9 +61,11 @@ func main() {
 	rescanInterval := flag.Duration("rescan-interval", 10*time.Second, "with -sync-folder, how often to look for shards other replicas wrote (0: only at startup and when a lookup misses)")
 	flag.Parse()
 
-	if os.Getenv("DEBUG") != "" {
-		slog.SetLogLoggerLevel(slog.LevelDebug)
+	flushLogs, err := logging.Setup()
+	if err != nil {
+		log.Fatalf("init logger: %v", err)
 	}
+	defer flushLogs()
 
 	resolvedAuthToken := resolveAuthToken(*authToken)
 

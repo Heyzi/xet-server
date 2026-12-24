@@ -351,7 +351,7 @@
       },
       "targets": [
         {
-          "expr": "(100 * sum(rate(xet_proxy_http_errors_total{instance=~\"$instance\"}[5m])) / sum(rate(xet_proxy_http_requests_total{instance=~\"$instance\"}[5m]))) or vector(0)",
+          "expr": "(100 * sum(rate(xet_proxy_http_requests_total{instance=~\"$instance\",status_class=\"5xx\"}[5m])) / sum(rate(xet_proxy_http_requests_total{instance=~\"$instance\"}[5m]))) or vector(0)",
           "refId": "A",
           "datasource": {
             "type": "prometheus",
@@ -1026,7 +1026,7 @@
       },
       "targets": [
         {
-          "expr": "sum by (port) (rate(xet_proxy_http_errors_total{instance=~\"$instance\"}[5m]))",
+          "expr": "sum by (port) (rate(xet_proxy_http_requests_total{instance=~\"$instance\",status_class=\"5xx\"}[5m]))",
           "refId": "A",
           "datasource": {
             "type": "prometheus",

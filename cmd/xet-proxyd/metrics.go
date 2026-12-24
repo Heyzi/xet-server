@@ -124,6 +124,9 @@ type metricsState struct {
 	s3Mu  sync.RWMutex
 	s3Ops map[string]*opMetrics
 
+	mirrorMu        sync.RWMutex
+	mirrorFallbacks map[string]*atomic.Uint64
+
 	snapMu      sync.RWMutex
 	snapTargets map[string]*snapshotTargetMetrics
 
@@ -138,12 +141,13 @@ var proxyMetrics = newMetricsState()
 
 func newMetricsState() *metricsState {
 	m := &metricsState{
-		startTime:   time.Now(),
-		cas:         &portMetrics{name: "cas"},
-		hub:         &portMetrics{name: "hub"},
-		upstreamOps: make(map[string]*opMetrics),
-		s3Ops:       make(map[string]*opMetrics),
-		snapTargets: make(map[string]*snapshotTargetMetrics),
+		startTime:       time.Now(),
+		cas:             &portMetrics{name: "cas"},
+		hub:             &portMetrics{name: "hub"},
+		upstreamOps:     make(map[string]*opMetrics),
+		s3Ops:           make(map[string]*opMetrics),
+		snapTargets:     make(map[string]*snapshotTargetMetrics),
+		mirrorFallbacks: make(map[string]*atomic.Uint64),
 	}
 	m.snapshotCycleOK.Store(true)
 	return m
@@ -172,6 +176,22 @@ func (m *metricsState) recordUpstream(kind string, dur time.Duration, err error)
 
 func (m *metricsState) recordS3(op string, dur time.Duration, err error) {
 	getOrCreateOp(&m.s3Mu, m.s3Ops, op).observe(dur, err)
+}
+
+func (m *metricsState) recordMirrorFallback(mirror string) {
+	m.mirrorMu.RLock()
+	c, ok := m.mirrorFallbacks[mirror]
+	m.mirrorMu.RUnlock()
+	if !ok {
+		m.mirrorMu.Lock()
+		c, ok = m.mirrorFallbacks[mirror]
+		if !ok {
+			c = &atomic.Uint64{}
+			m.mirrorFallbacks[mirror] = c
+		}
+		m.mirrorMu.Unlock()
+	}
+	c.Add(1)
 }
 
 func (m *metricsState) port(name string) *portMetrics {
@@ -400,6 +420,19 @@ func metricsHandler() http.HandlerFunc {
 
 		// Upstream calls
 		writeOpMetrics(b, "xet_proxy_upstream", "kind", &proxyMetrics.upstreamMu, proxyMetrics.upstreamOps)
+		proxyMetrics.mirrorMu.RLock()
+		if len(proxyMetrics.mirrorFallbacks) > 0 {
+			mirrors := make([]string, 0, len(proxyMetrics.mirrorFallbacks))
+			for m := range proxyMetrics.mirrorFallbacks {
+				mirrors = append(mirrors, m)
+			}
+			sort.Strings(mirrors)
+			fmt.Fprintf(b, "# HELP xet_proxy_upstream_mirror_fallbacks_total Total fallbacks to configured Hub mirrors.\n# TYPE xet_proxy_upstream_mirror_fallbacks_total counter\n")
+			for _, m := range mirrors {
+				fmt.Fprintf(b, "xet_proxy_upstream_mirror_fallbacks_total{mirror=%q} %d\n", m, proxyMetrics.mirrorFallbacks[m].Load())
+			}
+		}
+		proxyMetrics.mirrorMu.RUnlock()
 		// S3 operations
 		writeOpMetrics(b, "xet_proxy_s3", "op", &proxyMetrics.s3Mu, proxyMetrics.s3Ops)
 
