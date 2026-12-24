@@ -11,8 +11,8 @@
 package casserver
 
 import (
-	"bytes"
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
