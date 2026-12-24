@@ -266,7 +266,7 @@
       "id": 10,
       "type": "stat",
       "title": "Cache size",
-      "description": "Total known size of cached files in hubserver.",
+      "description": "Total raw size in bytes of xorbs stored in CAS/OBS.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

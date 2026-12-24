@@ -45,6 +45,7 @@ import (
 	"github.com/guilt/xet-server/internal/apidocs"
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
+	"github.com/guilt/xet-server/internal/merklehash"
 	"github.com/guilt/xet-server/internal/landingpage"
 	"github.com/guilt/xet-server/internal/logging"
 	"github.com/guilt/xet-server/internal/proxycas"
@@ -168,19 +169,37 @@ func main() {
 	}
 	proxyMetrics.hubStats = hubSrv.Stats
 	proxyMetrics.hubDownloadStats = hubSrv.DownloadStats
-	proxyMetrics.hubCatalogStats = func() (int, int, int64) {
+	proxyMetrics.catalogStats = func() catalogMetrics {
 		revs := hubSrv.Embedded.ListCachedRevisions()
-		seen := make(map[string]struct{}, len(revs))
-		var files int
-		var totalBytes int64
+		seenIndexed := make(map[string]struct{}, len(revs))
+		seenCached := make(map[string]struct{}, len(revs))
+		var hashes []merklehash.Hash
+		var out catalogMetrics
 		for _, cr := range revs {
-			seen[cr.RepoID] = struct{}{}
-			files += cr.FileCount
+			seenIndexed[cr.RepoID] = struct{}{}
+			out.IndexedFiles += cr.FileCount
 			if cr.SizeKnown {
-				totalBytes += cr.TotalSize
+				out.IndexedBytes += cr.TotalSize
+			}
+			for _, f := range cr.Files {
+				if !f.XetHash.IsZero() {
+					hashes = append(hashes, f.XetHash)
+				}
 			}
 		}
-		return len(seen), files, totalBytes
+		present := casSrv.Embedded.CachedFileRecon(hashes)
+		for _, cr := range revs {
+			for _, f := range cr.Files {
+				if !f.XetHash.IsZero() && present[f.XetHash] {
+					seenCached[cr.RepoID] = struct{}{}
+					out.CachedFiles++
+				}
+			}
+		}
+		out.IndexedModels = len(seenIndexed)
+		out.CachedModels = len(seenCached)
+		out.CachedXorbs, out.CachedBytes = casSrv.Embedded.XorbStorageStats()
+		return out
 	}
 
 	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {

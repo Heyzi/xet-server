@@ -106,6 +106,13 @@ func (o *opMetrics) observe(dur time.Duration, err error) {
 	o.hist.observe(dur)
 }
 
+type catalogMetrics struct {
+	CachedModels, CachedFiles, CachedXorbs int
+	CachedBytes                            int64
+	IndexedModels, IndexedFiles            int
+	IndexedBytes                           int64
+}
+
 type metricsState struct {
 	startTime time.Time
 	s3Enabled atomic.Bool
@@ -116,7 +123,7 @@ type metricsState struct {
 	casStats         func() proxycas.CacheStats
 	hubStats         func() proxyhub.CacheStats
 	hubDownloadStats func() proxyhub.DownloadStats
-	hubCatalogStats  func() (models, files int, totalBytes int64)
+	catalogStats     func() catalogMetrics
 
 	upstreamMu  sync.RWMutex
 	upstreamOps map[string]*opMetrics
@@ -408,11 +415,15 @@ func metricsHandler() http.HandlerFunc {
 				fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
 			}
 		}
-		if proxyMetrics.hubCatalogStats != nil {
-			models, files, totalBytes := proxyMetrics.hubCatalogStats()
-			fmt.Fprintf(b, "# HELP xet_proxy_cached_models Number of unique repositories cached in hubserver.\n# TYPE xet_proxy_cached_models gauge\nxet_proxy_cached_models %d\n", models)
-			fmt.Fprintf(b, "# HELP xet_proxy_cached_files Number of file entries cached across all revisions in hubserver.\n# TYPE xet_proxy_cached_files gauge\nxet_proxy_cached_files %d\n", files)
-			fmt.Fprintf(b, "# HELP xet_proxy_cached_bytes Total known size in bytes of cached files in hubserver.\n# TYPE xet_proxy_cached_bytes gauge\nxet_proxy_cached_bytes %d\n", totalBytes)
+		if proxyMetrics.catalogStats != nil {
+			cs := proxyMetrics.catalogStats()
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_models Number of unique repositories with at least one file cached in CAS.\n# TYPE xet_proxy_cached_models gauge\nxet_proxy_cached_models %d\n", cs.CachedModels)
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_files Number of file entries cached in CAS file_recon.\n# TYPE xet_proxy_cached_files gauge\nxet_proxy_cached_files %d\n", cs.CachedFiles)
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_xorbs Number of xorbs stored in CAS.\n# TYPE xet_proxy_cached_xorbs gauge\nxet_proxy_cached_xorbs %d\n", cs.CachedXorbs)
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_bytes Total raw size in bytes of xorbs stored in CAS.\n# TYPE xet_proxy_cached_bytes gauge\nxet_proxy_cached_bytes %d\n", cs.CachedBytes)
+			fmt.Fprintf(b, "# HELP xet_proxy_indexed_models Number of unique repositories indexed in hubserver metadata.\n# TYPE xet_proxy_indexed_models gauge\nxet_proxy_indexed_models %d\n", cs.IndexedModels)
+			fmt.Fprintf(b, "# HELP xet_proxy_indexed_files Number of file entries indexed across all revisions in hubserver metadata.\n# TYPE xet_proxy_indexed_files gauge\nxet_proxy_indexed_files %d\n", cs.IndexedFiles)
+			fmt.Fprintf(b, "# HELP xet_proxy_indexed_bytes Total upstream-declared size in bytes of indexed files in hubserver metadata.\n# TYPE xet_proxy_indexed_bytes gauge\nxet_proxy_indexed_bytes %d\n", cs.IndexedBytes)
 		}
 		if proxyMetrics.hubDownloadStats != nil {
 			writeDownloadMetrics(b, proxyMetrics.hubDownloadStats())
