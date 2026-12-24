@@ -96,49 +96,6 @@ const snapshotVersion = 2
 // true of any periodic snapshot regardless of locking strategy.
 func (s *Server) Snapshot(path string) error {
 	gen := s.dirty.Load()
-	snap := snapshot{Version: snapshotVersion}
-
-	s.fileReconMu.RLock()
-	snap.FileRecon = make(map[merklehash.Hash][]shardformat.FileDataSequenceEntry, len(s.fileRecon))
-	for k, v := range s.fileRecon {
-		snap.FileRecon[k] = v
-	}
-	s.fileReconMu.RUnlock()
-
-	s.xorbMu.RLock()
-	snap.XorbFooters = make(map[merklehash.Hash]xorbformat.FooterV1, len(s.xorbFooters))
-	for k, v := range s.xorbFooters {
-		snap.XorbFooters[k] = v
-	}
-	snap.XorbRawLength = make(map[merklehash.Hash]int64, len(s.xorbRawLength))
-	for k, v := range s.xorbRawLength {
-		snap.XorbRawLength[k] = v
-	}
-	snap.XorbLastAccess = make(map[merklehash.Hash]time.Time, len(s.xorbLastAccess))
-	for k, v := range s.xorbLastAccess {
-		if !v.IsZero() {
-			snap.XorbLastAccess[k] = v
-		}
-	}
-	s.xorbMu.RUnlock()
-
-	s.sha256Mu.RLock()
-	snap.SHA256ToXet = make(map[string]merklehash.Hash, len(s.sha256ToXet))
-	for k, v := range s.sha256ToXet {
-		snap.SHA256ToXet[k] = v
-	}
-	s.sha256Mu.RUnlock()
-
-	s.chunkDedupMu.RLock()
-	snap.ChunkHashToShard = make(map[merklehash.Hash]merklehash.Hash, len(s.chunkHashToShard))
-	for k, v := range s.chunkHashToShard {
-		snap.ChunkHashToShard[k] = v
-	}
-	snap.ShardBodies = make(map[merklehash.Hash][]byte, len(s.shardBodies))
-	for k, v := range s.shardBodies {
-		snap.ShardBodies[k] = v
-	}
-	s.chunkDedupMu.RUnlock()
 
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
@@ -146,15 +103,79 @@ func (s *Server) Snapshot(path string) error {
 		return fmt.Errorf("casserver: create snapshot temp file: %w", err)
 	}
 	tmpName := tmp.Name()
-	bw := bufio.NewWriterSize(tmp, 256*1024)
-	if err := json.NewEncoder(bw).Encode(snap); err != nil {
+	cleanup := func() {
 		tmp.Close()
 		os.Remove(tmpName)
+	}
+	bw := bufio.NewWriterSize(tmp, 256*1024)
+	enc := json.NewEncoder(bw)
+
+	// Stream one index at a time so Snapshot never holds a full duplicate
+	// copy of all 7 maps simultaneously in RAM.
+	if _, err := fmt.Fprintf(bw, "{\"version\":%d", snapshotVersion); err != nil {
+		cleanup()
+		return fmt.Errorf("casserver: marshal snapshot: %w", err)
+	}
+	writeField := func(name string, v any) error {
+		if _, err := fmt.Fprintf(bw, ",%q:", name); err != nil {
+			return err
+		}
+		return enc.Encode(v)
+	}
+
+	s.fileReconMu.RLock()
+	err = writeField("file_recon", s.fileRecon)
+	s.fileReconMu.RUnlock()
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("casserver: marshal snapshot: %w", err)
+	}
+
+	s.xorbMu.RLock()
+	if err = writeField("xorb_footers", s.xorbFooters); err == nil {
+		err = writeField("xorb_raw_length", s.xorbRawLength)
+	}
+	if err == nil && len(s.xorbLastAccess) > 0 {
+		nonZero := make(map[merklehash.Hash]time.Time, len(s.xorbLastAccess))
+		for k, v := range s.xorbLastAccess {
+			if !v.IsZero() {
+				nonZero[k] = v
+			}
+		}
+		if len(nonZero) > 0 {
+			err = writeField("xorb_last_access", nonZero)
+		}
+	}
+	s.xorbMu.RUnlock()
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("casserver: marshal snapshot: %w", err)
+	}
+
+	s.sha256Mu.RLock()
+	err = writeField("sha256_to_xet", s.sha256ToXet)
+	s.sha256Mu.RUnlock()
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("casserver: marshal snapshot: %w", err)
+	}
+
+	s.chunkDedupMu.RLock()
+	if err = writeField("chunk_hash_to_shard", s.chunkHashToShard); err == nil {
+		err = writeField("shard_bodies", s.shardBodies)
+	}
+	s.chunkDedupMu.RUnlock()
+	if err != nil {
+		cleanup()
+		return fmt.Errorf("casserver: marshal snapshot: %w", err)
+	}
+
+	if err := bw.WriteByte('}'); err != nil {
+		cleanup()
 		return fmt.Errorf("casserver: marshal snapshot: %w", err)
 	}
 	if err := bw.Flush(); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		cleanup()
 		return fmt.Errorf("casserver: write snapshot temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -187,39 +208,44 @@ func (s *Server) LoadSnapshotStrict(path string) error {
 }
 
 func (s *Server) loadSnapshot(path string, strict bool) error {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if os.IsNotExist(err) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("casserver: read snapshot: %w", err)
 	}
+	defer f.Close()
 
-	// Peek at just the version field first: an unknown-version snapshot
-	// should never crash a restart. Fields whose meaning/type changed
-	// won't decode into the current struct anyway (e.g. v1's
-	// chunk_hash_to_shard was map[Hash][]byte, v2 is map[Hash]Hash), so
-	// pushing on with a strict Unmarshal would surface as a confusing
-	// parse error instead of the honest "old snapshot, starting fresh
-	// for changed fields" story.
-	var versionOnly struct {
-		Version int `json:"version"`
+	// Stream from disk so large snapshots never allocate a second copy of
+	// the raw JSON file in RAM alongside the decoded maps.
+	var snap snapshot
+	if err := json.NewDecoder(bufio.NewReaderSize(f, 256*1024)).Decode(&snap); err != nil {
+		// Peek at version on parse failure: fields whose type changed
+		// between snapshot versions (e.g. v1 chunk_hash_to_shard) fail
+		// decoding into the current struct.
+		if _, sErr := f.Seek(0, 0); sErr == nil {
+			var versionOnly struct {
+				Version int `json:"version"`
+			}
+			if vErr := json.NewDecoder(bufio.NewReaderSize(f, 64*1024)).Decode(&versionOnly); vErr == nil && versionOnly.Version != snapshotVersion {
+				if strict {
+					return fmt.Errorf("unsupported CAS snapshot version %d", versionOnly.Version)
+				}
+				slog.Warn("casserver: snapshot version mismatch; starting fresh (xorbs on disk remain, indices will rebuild on next upload)",
+					"snapshotVersion", versionOnly.Version, "expectedVersion", snapshotVersion, "path", path)
+				return nil
+			}
+		}
+		return fmt.Errorf("casserver: parse snapshot: %w", err)
 	}
-	if err := json.Unmarshal(data, &versionOnly); err != nil {
-		return fmt.Errorf("casserver: parse snapshot version: %w", err)
-	}
-	if versionOnly.Version != snapshotVersion {
+	if snap.Version != snapshotVersion {
 		if strict {
-			return fmt.Errorf("unsupported CAS snapshot version %d", versionOnly.Version)
+			return fmt.Errorf("unsupported CAS snapshot version %d", snap.Version)
 		}
 		slog.Warn("casserver: snapshot version mismatch; starting fresh (xorbs on disk remain, indices will rebuild on next upload)",
-			"snapshotVersion", versionOnly.Version, "expectedVersion", snapshotVersion, "path", path)
+			"snapshotVersion", snap.Version, "expectedVersion", snapshotVersion, "path", path)
 		return nil
-	}
-
-	var snap snapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return fmt.Errorf("casserver: parse snapshot: %w", err)
 	}
 
 	if snap.FileRecon != nil {

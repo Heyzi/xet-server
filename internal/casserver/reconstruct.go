@@ -161,12 +161,17 @@ func (s *Server) writeTerm(ctx context.Context, hash merklehash.Hash, chunkStart
 	}
 	defer data.Close()
 
+	var payloadBuf []byte
 	for i := firstNeeded; i <= lastNeeded; i++ {
 		header, err := xorbformat.ReadChunkHeader(data)
 		if err != nil {
 			return fmt.Errorf("xorb %s chunk %d: read header: %w", hash.Hex(), i, err)
 		}
-		payload := make([]byte, header.CompressedLength)
+		n := int(header.CompressedLength)
+		if cap(payloadBuf) < n {
+			payloadBuf = make([]byte, n)
+		}
+		payload := payloadBuf[:n]
 		if _, err := io.ReadFull(data, payload); err != nil {
 			return fmt.Errorf("xorb %s chunk %d: read payload: %w", hash.Hex(), i, err)
 		}

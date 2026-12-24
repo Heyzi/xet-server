@@ -255,22 +255,28 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 
 	// --- sweep the shards: drop dead files and dead xorb-infos ---------
 	type survivor struct {
-		hash merklehash.Hash
-		body []byte
+		hash  merklehash.Hash
+		body  []byte
+		files []shardformat.FileEntry
+		xorbs []shardformat.XorbEntry
 	}
 	var survivors []survivor
 	var obsolete []merklehash.Hash // shard files to remove once the new index is in place
 	for _, h := range hashes {
 		body := bodies[h]
 		if recent[h] {
-			survivors = append(survivors, survivor{h, body})
+			sv := survivor{hash: h, body: body}
+			if shard, err := shardformat.ReadShard(bytes.NewReader(body)); err == nil {
+				sv.files, sv.xorbs = shard.Files, shard.Xorbs
+			}
+			survivors = append(survivors, sv)
 			report.ShardsKept++
 			continue
 		}
 		shard, err := shardformat.ReadShard(bytes.NewReader(body))
 		if err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("shard %s: does not parse, kept as is: %v", h.Hex(), err))
-			survivors = append(survivors, survivor{h, body})
+			survivors = append(survivors, survivor{hash: h, body: body})
 			report.ShardsKept++
 			continue
 		}
@@ -288,7 +294,7 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 		}
 		switch {
 		case len(files) == len(shard.Files) && len(xorbs) == len(shard.Xorbs):
-			survivors = append(survivors, survivor{h, body})
+			survivors = append(survivors, survivor{hash: h, body: body, files: files, xorbs: xorbs})
 			report.ShardsKept++
 		case len(files) == 0 && len(xorbs) == 0:
 			obsolete = append(obsolete, h)
@@ -310,7 +316,7 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 					return report, fmt.Errorf("casserver: gc: persist rewritten shard: %w", err)
 				}
 			}
-			survivors = append(survivors, survivor{newHash, newBody})
+			survivors = append(survivors, survivor{hash: newHash, body: newBody, files: files, xorbs: xorbs})
 			obsolete = append(obsolete, h)
 			report.ShardsRewritten++
 		}
@@ -325,12 +331,7 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 		newXorbToShard := make(map[merklehash.Hash]merklehash.Hash)
 		indexedAtNow := time.Now()
 		for _, sv := range survivors {
-			shard, err := shardformat.ReadShard(bytes.NewReader(sv.body))
-			if err != nil {
-				report.Errors = append(report.Errors, fmt.Sprintf("shard %s: re-index: %v", sv.hash.Hex(), err))
-				continue
-			}
-			for _, f := range shard.Files {
+			for _, f := range sv.files {
 				newFileRecon[f.Header.FileHash] = f.Entries
 				if f.MetadataExt != nil {
 					newSHA256ToXet[f.MetadataExt.SHA256.Hex()] = f.Header.FileHash
@@ -339,7 +340,7 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 			if _, exists := newShardBodies[sv.hash]; !exists {
 				newShardBodies[sv.hash] = sv.body
 			}
-			for _, x := range shard.Xorbs {
+			for _, x := range sv.xorbs {
 				if _, exists := newXorbToShard[x.Header.XorbHash]; !exists {
 					newXorbToShard[x.Header.XorbHash] = sv.hash
 				}
@@ -451,20 +452,6 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 		"xorbsDeleted", report.XorbsDeleted, "bytesFreed", report.XorbsDeletedBytes,
 		"xorbsDeferred", report.XorbsDeferred, "keepUnknown", report.KeepUnknown, "errors", len(report.Errors))
 	return report, nil
-}
-
-// shardAge is the later of when this process indexed shard h and its
-// file's modification time in the shard dir (the durable record, which
-// also covers a shard restored from a snapshot). Zero if neither is
-// known, which any grace treats as old. Caller holds chunkDedupMu.
-func (s *Server) shardAge(h merklehash.Hash) time.Time {
-	t := s.shardIndexedAt[h]
-	if dir := s.ShardDir(); dir != "" {
-		if info, err := os.Stat(filepath.Join(dir, h.Hex())); err == nil && info.ModTime().After(t) {
-			t = info.ModTime()
-		}
-	}
-	return t
 }
 
 // GCPath is where cmd/xetd mounts GCHandler on the CAS port. It is not

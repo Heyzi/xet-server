@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 )
 
 // verifyChunkSize is how much of the existing blob and the incoming
@@ -17,6 +18,13 @@ import (
 // that a mismatch near the start of a large object is detected almost
 // immediately rather than after a large partial read.
 const verifyChunkSize = 256 * 1024
+
+var verifyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, verifyChunkSize)
+		return &b
+	},
+}
 
 // VerifyingStore wraps a Store to add an opt-in verification pass on
 // every dedup hit: when Put finds key already exists, instead of trusting
@@ -156,17 +164,21 @@ func compareStreams(ctx context.Context, existing io.Reader, incoming io.Reader,
 	if int64(bufSize) > n {
 		bufSize = int(n)
 	}
-	existingBuf := make([]byte, bufSize)
-	incomingBuf := make([]byte, bufSize)
+	existingBufPtr := verifyBufPool.Get().(*[]byte)
+	incomingBufPtr := verifyBufPool.Get().(*[]byte)
 
-	readLoop := func(r io.Reader, buf []byte, req <-chan int, out chan<- readResult) {
+	readLoop := func(r io.Reader, bufPtr *[]byte, req <-chan int, out chan<- readResult) {
+		defer verifyBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for want := range req {
 			nRead, err := io.ReadFull(r, buf[:want])
 			out <- readResult{n: nRead, err: err}
 		}
 	}
-	go readLoop(existing, existingBuf, reqExisting, existingCh)
-	go readLoop(incoming, incomingBuf, reqIncoming, incomingCh)
+	existingBuf := (*existingBufPtr)[:bufSize]
+	incomingBuf := (*incomingBufPtr)[:bufSize]
+	go readLoop(existing, existingBufPtr, reqExisting, existingCh)
+	go readLoop(incoming, incomingBufPtr, reqIncoming, incomingCh)
 	defer func() {
 		close(reqExisting)
 		close(reqIncoming)

@@ -19,10 +19,6 @@ type Group[V any] struct {
 	m  map[string]*call[V]
 }
 
-func (g *Group[V]) Do(key string, fn func() (V, error)) (V, error, bool) {
-	return g.DoContext(context.Background(), key, func(context.Context) (V, error) { return fn() })
-}
-
 // DoContext retains the first caller's values but shares cancellation across
 // all callers. Each waiter can leave independently.
 func (g *Group[V]) DoContext(ctx context.Context, key string, fn func(context.Context) (V, error)) (v V, err error, shared bool) {

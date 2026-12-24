@@ -97,6 +97,8 @@ func (s *Store) bucketURL() string {
 	return fmt.Sprintf("%s/%s", s.Endpoint, s.Bucket)
 }
 
+func (s *Store) ObjectURL(key string) string { return s.objectURL(key) }
+
 func (s *Store) objectURL(key string) string {
 	return fmt.Sprintf("%s/%s%s", s.bucketURL(), s.Prefix, key)
 }
@@ -170,11 +172,29 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64) (w
 	return s.PutUnchecked(ctx, key, r, size)
 }
 
+// StatusError reports an unexpected HTTP status code from S3.
+type StatusError struct {
+	Op     string
+	Key    string
+	Status int
+	Detail string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("s3store: %s %s: unexpected status %d: %s", e.Op, e.Key, e.Status, e.Detail)
+}
+
 // PutUnchecked uploads size bytes from r under key without issuing a
 // preceding HEAD check. Safe for content-addressed immutable blobs when
 // the caller already checked its local index or wants to eliminate the
 // extra round trip.
 func (s *Store) PutUnchecked(ctx context.Context, key string, r io.Reader, size int64) (written bool, err error) {
+	return s.PutUncheckedWithContentType(ctx, key, "application/octet-stream", r, size)
+}
+
+// PutUncheckedWithContentType uploads size bytes from r under key with an
+// explicit Content-Type, overwriting any existing object and recording S3 metrics.
+func (s *Store) PutUncheckedWithContentType(ctx context.Context, key, contentType string, r io.Reader, size int64) (written bool, err error) {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(key), io.NopCloser(io.LimitReader(r, size)))
 	if err != nil {
@@ -182,7 +202,7 @@ func (s *Store) PutUnchecked(ctx context.Context, key string, r io.Reader, size 
 		return false, err
 	}
 	req.ContentLength = size
-	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Content-Type", contentType)
 
 	resp, err := s.do(req, sigv4.UnsignedPayload)
 	if err != nil {
@@ -191,8 +211,8 @@ func (s *Store) PutUnchecked(ctx context.Context, key string, r io.Reader, size 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(resp.Body)
-		err := fmt.Errorf("s3store: PUT %s: unexpected status %s: %s", key, resp.Status, body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		err := &StatusError{Op: "PUT", Key: key, Status: resp.StatusCode, Detail: string(body)}
 		s.observe("put", start, err)
 		return false, err
 	}

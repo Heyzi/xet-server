@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/guilt/xet-server/internal/sigv4"
 	"github.com/guilt/xet-server/internal/storage"
 	"github.com/guilt/xet-server/internal/storage/fsstore"
 	"github.com/guilt/xet-server/internal/storage/s3store"
@@ -60,25 +59,14 @@ func flushSnapshotsOnShutdown(loop *sync.WaitGroup, s *s3store.Store, targets []
 	saveSnapshots(finalCtx, s, targets)
 }
 
-type httpStatusError struct {
-	op     string
-	key    string
-	status int
-	detail string
-}
-
-func (e httpStatusError) Error() string {
-	return fmt.Sprintf("%s %s: unexpected status %d: %s", e.op, e.key, e.status, e.detail)
-}
-
 func isRetryableStatus(code int) bool {
 	return code < 400 || code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
 
 func isRetryableSnapshotError(err error) bool {
-	var statusErr httpStatusError
+	var statusErr *s3store.StatusError
 	if errors.As(err, &statusErr) {
-		return isRetryableStatus(statusErr.status)
+		return isRetryableStatus(statusErr.Status)
 	}
 	// s3store.Get formats unexpected responses as "...: unexpected status 403 Forbidden: ...".
 	if _, after, ok := strings.Cut(err.Error(), "unexpected status "); ok && len(after) >= 3 {
@@ -137,16 +125,6 @@ func parseBoolEnv(name string) bool {
 	default:
 		return false
 	}
-}
-
-func s3ObjectURL(s *s3store.Store, key string) string {
-	if s.VirtualHost {
-		if scheme, rest, ok := strings.Cut(s.Endpoint, "://"); ok {
-			return fmt.Sprintf("%s://%s.%s/%s%s", scheme, s.Bucket, rest, s.Prefix, key)
-		}
-		return fmt.Sprintf("%s.%s/%s%s", s.Bucket, s.Endpoint, s.Prefix, key)
-	}
-	return fmt.Sprintf("%s/%s/%s%s", s.Endpoint, s.Bucket, s.Prefix, key)
 }
 
 func restoreSnapshots(ctx context.Context, s *s3store.Store, paths ...string) error {
@@ -328,8 +306,8 @@ func uploadSnapshotIfChanged(ctx context.Context, s *s3store.Store, path string)
 	return false, nil
 }
 
-// uploadSnapshotToS3 performs a direct SigV4 PUT so existing snapshot keys are
-// atomically overwritten (s3store.Put skips writes when the key already exists).
+// uploadSnapshotToS3 uploads srcPath via s3store so existing snapshot keys
+// are overwritten and S3 metrics observe the PUT.
 func uploadSnapshotToS3(ctx context.Context, s *s3store.Store, key, srcPath string) error {
 	f, err := os.Open(srcPath)
 	if err != nil {
@@ -340,24 +318,9 @@ func uploadSnapshotToS3(ctx context.Context, s *s3store.Store, key, srcPath stri
 	if err != nil {
 		return err
 	}
-	urlStr := s3ObjectURL(s, key)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, urlStr, f)
-	if err != nil {
+	if _, err := s.PutUncheckedWithContentType(ctx, key, "application/json", f, fi.Size()); err != nil {
 		return err
 	}
-	req.ContentLength = fi.Size()
-	req.Header.Set("Content-Type", "application/json")
-	s.Signer.SignRequest(req, sigv4.UnsignedPayload, s.Now())
-	resp, err := s.HTTP.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return httpStatusError{op: "PUT snapshot", key: key, status: resp.StatusCode, detail: string(body)}
-	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	slog.Debug("snapshot uploaded to S3", "key", key, "bytes", fi.Size())
 	return nil
 }

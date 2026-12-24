@@ -21,25 +21,46 @@ var durationBuckets = [...]float64{
 	0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120,
 }
 
+type latencyHistogram struct {
+	buckets [len(durationBuckets) + 1]atomic.Uint64
+	nanos   atomic.Int64
+}
+
+func (h *latencyHistogram) observe(d time.Duration) {
+	i := sort.SearchFloat64s(durationBuckets[:], d.Seconds())
+	h.buckets[i].Add(1)
+	h.nanos.Add(d.Nanoseconds())
+}
+
+func (h *latencyHistogram) writePrometheus(b *bytes.Buffer, metric, labelName, labelVal string) {
+	var count uint64
+	for i, bound := range durationBuckets {
+		count += h.buckets[i].Load()
+		fmt.Fprintf(b, "%s_bucket{%s=%q,le=\"%g\"} %d\n", metric, labelName, labelVal, bound, count)
+	}
+	count += h.buckets[len(durationBuckets)].Load()
+	fmt.Fprintf(b, "%s_bucket{%s=%q,le=\"+Inf\"} %d\n", metric, labelName, labelVal, count)
+	fmt.Fprintf(b, "%s_sum{%s=%q} %.6f\n", metric, labelName, labelVal, time.Duration(h.nanos.Load()).Seconds())
+	fmt.Fprintf(b, "%s_count{%s=%q} %d\n", metric, labelName, labelVal, count)
+}
+
 type portMetrics struct {
-	name     string
-	inFlight atomic.Int64
-	bytes    atomic.Uint64
-	errors   atomic.Uint64
+	name        string
+	inFlight    atomic.Int64
+	bytes       atomic.Uint64
+	errors      atomic.Uint64 // 5xx only (server errors)
+	rateLimited atomic.Uint64 // HTTP 429
 
 	// requests[methodIdx][statusClassIdx]
 	// methodIdx: 0=GET, 1=HEAD, 2=POST, 3=PUT, 4=DELETE, 5=OTHER
 	// statusClassIdx: 0=2xx, 1=3xx, 2=4xx, 3=5xx
 	requests [6][4]atomic.Uint64
 
-	histBuckets [len(durationBuckets) + 1]atomic.Uint64
-	histNanos   atomic.Int64
+	hist latencyHistogram
 }
 
 func (p *portMetrics) addDuration(d time.Duration) {
-	i := sort.SearchFloat64s(durationBuckets[:], d.Seconds())
-	p.histBuckets[i].Add(1)
-	p.histNanos.Add(d.Nanoseconds())
+	p.hist.observe(d)
 }
 
 func methodIndex(method string) int {
@@ -72,10 +93,9 @@ type snapshotTargetMetrics struct {
 }
 
 type opMetrics struct {
-	total       atomic.Uint64
-	errors      atomic.Uint64
-	histBuckets [len(durationBuckets) + 1]atomic.Uint64
-	histNanos   atomic.Int64
+	total  atomic.Uint64
+	errors atomic.Uint64
+	hist   latencyHistogram
 }
 
 func (o *opMetrics) observe(dur time.Duration, err error) {
@@ -83,9 +103,7 @@ func (o *opMetrics) observe(dur time.Duration, err error) {
 	if err != nil {
 		o.errors.Add(1)
 	}
-	i := sort.SearchFloat64s(durationBuckets[:], dur.Seconds())
-	o.histBuckets[i].Add(1)
-	o.histNanos.Add(dur.Nanoseconds())
+	o.hist.observe(dur)
 }
 
 type metricsState struct {
@@ -98,6 +116,7 @@ type metricsState struct {
 	casStats         func() proxycas.CacheStats
 	hubStats         func() proxyhub.CacheStats
 	hubDownloadStats func() proxyhub.DownloadStats
+	hubCatalogStats  func() (models, files int, totalBytes int64)
 
 	upstreamMu  sync.RWMutex
 	upstreamOps map[string]*opMetrics
@@ -248,8 +267,11 @@ func instrumentHandler(port string, next http.Handler) http.Handler {
 		}
 		pm.addDuration(dur)
 		pm.bytes.Add(mw.bytes)
-		if mw.status >= 400 {
+		if mw.status >= 500 {
 			pm.errors.Add(1)
+		}
+		if mw.status == http.StatusTooManyRequests {
+			pm.rateLimited.Add(1)
 		}
 		if mw.status >= 200 && mw.status < 600 {
 			classIdx := mw.status/100 - 2
@@ -272,7 +294,6 @@ func metricsHandler() http.HandlerFunc {
 		b.Reset()
 		defer metricsBufPool.Put(b)
 
-		now := time.Now()
 		s3Enabled := 0
 		if proxyMetrics.s3Enabled.Load() {
 			s3Enabled = 1
@@ -285,7 +306,6 @@ func metricsHandler() http.HandlerFunc {
 		// Service state
 		fmt.Fprintf(b, "# HELP xet_proxy_up Always 1 while the proxy is serving.\n# TYPE xet_proxy_up gauge\nxet_proxy_up 1\n")
 		fmt.Fprintf(b, "# HELP xet_proxy_start_time_seconds Unix start time of the proxy process.\n# TYPE xet_proxy_start_time_seconds gauge\nxet_proxy_start_time_seconds %d\n", proxyMetrics.startTime.Unix())
-		fmt.Fprintf(b, "# HELP xet_proxy_uptime_seconds Process uptime in seconds.\n# TYPE xet_proxy_uptime_seconds gauge\nxet_proxy_uptime_seconds %.3f\n", now.Sub(proxyMetrics.startTime).Seconds())
 		fmt.Fprintf(b, "# HELP xet_proxy_s3_enabled 1 if S3/OBS backend is enabled.\n# TYPE xet_proxy_s3_enabled gauge\nxet_proxy_s3_enabled %d\n", s3Enabled)
 
 		// HTTP traffic
@@ -303,9 +323,13 @@ func metricsHandler() http.HandlerFunc {
 				}
 			}
 		}
-		fmt.Fprintf(b, "# HELP xet_proxy_http_errors_total Total HTTP requests returning 4xx/5xx.\n# TYPE xet_proxy_http_errors_total counter\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_errors_total Total HTTP requests returning 5xx server errors.\n# TYPE xet_proxy_http_errors_total counter\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
 			fmt.Fprintf(b, "xet_proxy_http_errors_total{port=%q} %d\n", pm.name, pm.errors.Load())
+		}
+		fmt.Fprintf(b, "# HELP xet_proxy_rate_limited_total Total HTTP requests rejected with 429 Too Many Requests.\n# TYPE xet_proxy_rate_limited_total counter\n")
+		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
+			fmt.Fprintf(b, "xet_proxy_rate_limited_total{port=%q} %d\n", pm.name, pm.rateLimited.Load())
 		}
 		fmt.Fprintf(b, "# HELP xet_proxy_http_response_bytes_total Total HTTP response body bytes sent.\n# TYPE xet_proxy_http_response_bytes_total counter\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
@@ -313,42 +337,62 @@ func metricsHandler() http.HandlerFunc {
 		}
 		fmt.Fprintf(b, "# HELP xet_proxy_http_request_duration_seconds HTTP request latency histogram.\n# TYPE xet_proxy_http_request_duration_seconds histogram\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
-			var count uint64
-			for i, bound := range durationBuckets {
-				count += pm.histBuckets[i].Load()
-				fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"%g\"} %d\n", pm.name, bound, count)
-			}
-			count += pm.histBuckets[len(durationBuckets)].Load()
-			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"+Inf\"} %d\n", pm.name, count)
-			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_sum{port=%q} %.6f\n", pm.name, time.Duration(pm.histNanos.Load()).Seconds())
-			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, count)
+			pm.hist.writePrometheus(b, "xet_proxy_http_request_duration_seconds", "port", pm.name)
 		}
 
 		// Cache & singleflight
-		if proxyMetrics.casStats != nil {
-			cs := proxyMetrics.casStats()
+		if proxyMetrics.casStats != nil || proxyMetrics.hubStats != nil {
+			var cs proxycas.CacheStats
+			var hs proxyhub.CacheStats
+			hasCAS := proxyMetrics.casStats != nil
+			hasHub := proxyMetrics.hubStats != nil
+			if hasCAS {
+				cs = proxyMetrics.casStats()
+			}
+			if hasHub {
+				hs = proxyMetrics.hubStats()
+			}
 			fmt.Fprintf(b, "# HELP xet_proxy_cache_hits_total Total cache hits.\n# TYPE xet_proxy_cache_hits_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_xorb\"} %d\n", cs.XorbHits)
-			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_recon\"} %d\n", cs.ReconHits)
+			if hasCAS {
+				fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_xorb\"} %d\n", cs.XorbHits)
+				fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_recon\"} %d\n", cs.ReconHits)
+			}
+			if hasHub {
+				fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"hub\"} %d\n", hs.Hits)
+			}
 			fmt.Fprintf(b, "# HELP xet_proxy_cache_misses_total Total cache misses.\n# TYPE xet_proxy_cache_misses_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_xorb\"} %d\n", cs.XorbMisses)
-			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
-			fmt.Fprintf(b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
-			fmt.Fprintf(b, "# HELP xet_proxy_cas_xorb_serves_total Total xorb fetches served by delivery mode.\n# TYPE xet_proxy_cas_xorb_serves_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"stream\"} %d\n", cs.XorbServesStream)
-			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign\"} %d\n", cs.XorbServesPresign)
-			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign_error\"} %d\n", cs.XorbServesPresignErr)
+			if hasCAS {
+				fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_xorb\"} %d\n", cs.XorbMisses)
+				fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
+			}
+			if hasHub {
+				fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"hub\"} %d\n", hs.Misses)
+			}
+			if hasCAS {
+				fmt.Fprintf(b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
+				fmt.Fprintf(b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
+				fmt.Fprintf(b, "# HELP xet_proxy_cas_xorb_serves_total Total xorb fetches served by delivery mode.\n# TYPE xet_proxy_cas_xorb_serves_total counter\n")
+				fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"stream\"} %d\n", cs.XorbServesStream)
+				fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign\"} %d\n", cs.XorbServesPresign)
+				fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign_error\"} %d\n", cs.XorbServesPresignErr)
+			}
+			if hasHub {
+				fmt.Fprintf(b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
+				fmt.Fprintf(b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
+			}
 			fmt.Fprintf(b, "# HELP xet_proxy_singleflight_shared_total Total duplicate in-flight requests coalesced.\n# TYPE xet_proxy_singleflight_shared_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
+			if hasCAS {
+				fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
+			}
+			if hasHub {
+				fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
+			}
 		}
-		if proxyMetrics.hubStats != nil {
-			hs := proxyMetrics.hubStats()
-			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"hub\"} %d\n", hs.Hits)
-			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"hub\"} %d\n", hs.Misses)
-			fmt.Fprintf(b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
-			fmt.Fprintf(b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
-			fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
+		if proxyMetrics.hubCatalogStats != nil {
+			models, files, totalBytes := proxyMetrics.hubCatalogStats()
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_models Number of unique repositories cached in hubserver.\n# TYPE xet_proxy_cached_models gauge\nxet_proxy_cached_models %d\n", models)
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_files Number of file entries cached across all revisions in hubserver.\n# TYPE xet_proxy_cached_files gauge\nxet_proxy_cached_files %d\n", files)
+			fmt.Fprintf(b, "# HELP xet_proxy_cached_bytes Total known size in bytes of cached files in hubserver.\n# TYPE xet_proxy_cached_bytes gauge\nxet_proxy_cached_bytes %d\n", totalBytes)
 		}
 		if proxyMetrics.hubDownloadStats != nil {
 			writeDownloadMetrics(b, proxyMetrics.hubDownloadStats())
@@ -396,7 +440,6 @@ func metricsHandler() http.HandlerFunc {
 			{Name: "/memory/classes/heap/released:bytes"},
 			{Name: "/memory/classes/total:bytes"},
 			{Name: "/gc/cycles/total:gc-cycles"},
-			{Name: "/sched/goroutines:goroutines"},
 		}
 		metrics.Read(samples)
 		val := func(i int) uint64 {
@@ -405,11 +448,10 @@ func metricsHandler() http.HandlerFunc {
 			}
 			return 0
 		}
-		heapInuse := val(0)
+		heapObjects := val(0)
 		heapSys := val(0) + val(1) + val(2)
 		fmt.Fprintf(b, "# HELP go_goroutines Number of goroutines currently existing.\n# TYPE go_goroutines gauge\ngo_goroutines %d\n", runtime.NumGoroutine())
-		fmt.Fprintf(b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", heapInuse)
-		fmt.Fprintf(b, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n# TYPE go_memstats_heap_inuse_bytes gauge\ngo_memstats_heap_inuse_bytes %d\n", heapInuse)
+		fmt.Fprintf(b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", heapObjects)
 		fmt.Fprintf(b, "# HELP go_memstats_heap_sys_bytes Number of heap bytes obtained from system.\n# TYPE go_memstats_heap_sys_bytes gauge\ngo_memstats_heap_sys_bytes %d\n", heapSys)
 		fmt.Fprintf(b, "# HELP go_memstats_sys_bytes Number of bytes obtained from system.\n# TYPE go_memstats_sys_bytes gauge\ngo_memstats_sys_bytes %d\n", val(3))
 		fmt.Fprintf(b, "# HELP go_gc_cycles_total Total number of completed GC cycles.\n# TYPE go_gc_cycles_total counter\ngo_gc_cycles_total %d\n", val(4))
@@ -491,24 +533,21 @@ func writeOpMetrics(b *bytes.Buffer, prefix, labelName string, mu *sync.RWMutex,
 	if len(ops) == 0 {
 		return
 	}
+	keys := make([]string, 0, len(ops))
+	for k := range ops {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	fmt.Fprintf(b, "# HELP %s_requests_total Total operations completed.\n# TYPE %s_requests_total counter\n", prefix, prefix)
-	for k, op := range ops {
-		fmt.Fprintf(b, "%s_requests_total{%s=%q} %d\n", prefix, labelName, k, op.total.Load())
+	for _, k := range keys {
+		fmt.Fprintf(b, "%s_requests_total{%s=%q} %d\n", prefix, labelName, k, ops[k].total.Load())
 	}
 	fmt.Fprintf(b, "# HELP %s_errors_total Total operations returning an error.\n# TYPE %s_errors_total counter\n", prefix, prefix)
-	for k, op := range ops {
-		fmt.Fprintf(b, "%s_errors_total{%s=%q} %d\n", prefix, labelName, k, op.errors.Load())
+	for _, k := range keys {
+		fmt.Fprintf(b, "%s_errors_total{%s=%q} %d\n", prefix, labelName, k, ops[k].errors.Load())
 	}
 	fmt.Fprintf(b, "# HELP %s_duration_seconds Operation latency histogram.\n# TYPE %s_duration_seconds histogram\n", prefix, prefix)
-	for k, op := range ops {
-		var count uint64
-		for i, bound := range durationBuckets {
-			count += op.histBuckets[i].Load()
-			fmt.Fprintf(b, "%s_duration_seconds_bucket{%s=%q,le=\"%g\"} %d\n", prefix, labelName, k, bound, count)
-		}
-		count += op.histBuckets[len(durationBuckets)].Load()
-		fmt.Fprintf(b, "%s_duration_seconds_bucket{%s=%q,le=\"+Inf\"} %d\n", prefix, labelName, k, count)
-		fmt.Fprintf(b, "%s_duration_seconds_sum{%s=%q} %.6f\n", prefix, labelName, k, time.Duration(op.histNanos.Load()).Seconds())
-		fmt.Fprintf(b, "%s_duration_seconds_count{%s=%q} %d\n", prefix, labelName, k, count)
+	for _, k := range keys {
+		ops[k].hist.writePrometheus(b, prefix+"_duration_seconds", labelName, k)
 	}
 }

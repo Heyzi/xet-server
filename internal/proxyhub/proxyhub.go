@@ -47,11 +47,11 @@ package proxyhub
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,7 +132,8 @@ type Server struct {
 	resolveFreshness  *ttlCache[struct{}]
 
 	xetTokenCache *ttlCache[*hfclient.XetToken]
-	casURLCache   *ttlCache[string]
+	casURL        atomic.Pointer[string]
+	hubOrigin     *url.URL
 
 	// accessTokenIndex maps a relayed xet access token back to the Hub
 	// call parameters (and the caller's credential) that minted it, so a
@@ -172,8 +173,6 @@ type Server struct {
 	singleflightShared atomic.Uint64
 }
 
-const casURLCacheKey = "cas-url"
-
 // callDefaultTimeout is MetadataCallTimeout's default - generous for a
 // small JSON/header response over a normal connection, short enough
 // that a slow-drip upstream response doesn't hold this package's own
@@ -195,10 +194,10 @@ func New(hubBaseURL, casBaseURL string) *Server {
 		treeFreshness:       newTTLCache[struct{}](),
 		resolveFreshness:    newTTLCache[struct{}](),
 		xetTokenCache:       newTTLCache[*hfclient.XetToken](),
-		casURLCache:         newTTLCache[string](),
 		accessTokenIndex:    make(map[string]tokenRecord),
 		fileSizeByXetHash:   make(map[merklehash.Hash]int64),
 	}
+	s.hubOrigin, _ = url.Parse(s.Hub.HubBaseURL)
 	var noAuth auth.Authenticator = auth.NoAuth{}
 	s.authenticator.Store(&noAuth)
 	s.Embedded = hubserver.New(casBaseURL, s)
@@ -305,14 +304,12 @@ func (s *Server) RehydrateFileSizes() {
 	slog.Info("proxyhub: rehydrated file sizes from snapshot", "count", len(sizes))
 }
 
-// SetAuthenticator gates this package's own handlers (see
-// authenticator's doc comment on proxycas.Server for why this package
-// needs its own copy, checked before any upstream call - the same
-// reasoning applies here) AND forwards to Embedded, so its own scope
-// checks stay in sync.
+// SetAuthenticator gates this package's own handlers. Embedded keeps
+// auth.NoAuth{} because every route delegated to it already passed
+// proxyhub.requireScope (which may also translate BasicAuth to Bearer
+// on a cloned request).
 func (s *Server) SetAuthenticator(a auth.Authenticator) {
 	s.authenticator.Store(&a)
-	s.Embedded.SetAuthenticator(a)
 }
 
 func (s *Server) SetRateLimiter(l *ratelimit.Limiter) {
@@ -383,8 +380,8 @@ func (s *Server) allowRequest(w http.ResponseWriter, r *http.Request) bool {
 	if limiter == nil {
 		return true
 	}
-	if !limiter.AllowRequest(r) {
-		w.Header().Set("Retry-After", strconv.Itoa(limiter.RetryAfterSecondsForRequest(r)))
+	if allowed, retryAfter := limiter.AllowRequest(r); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 		httpErrorJSON(w, "rate limit exceeded", http.StatusTooManyRequests)
 		return false
 	}
@@ -408,14 +405,7 @@ func (s *Server) routes() {
 // package this one only otherwise touches through its exported
 // Ingest*/Has*/ServeHTTP surface.
 func splitRepoPath(rest string) (repoType, repoID string, tail []string, ok bool) {
-	parts := strings.Split(rest, "/")
-	if len(parts) < 3 {
-		return "", "", nil, false
-	}
-	repoTypePlural := parts[0]
-	repoType = strings.TrimSuffix(repoTypePlural, "s")
-	repoID = parts[1] + "/" + parts[2]
-	return repoType, repoID, parts[3:], true
+	return hubserver.SplitRepoPath(rest)
 }
 
 func (s *Server) handleAPIGet(w http.ResponseWriter, r *http.Request) {
@@ -523,72 +513,11 @@ func (s *Server) handleResolveDispatch(w http.ResponseWriter, r *http.Request) {
 // unexported helper of a package this one only otherwise touches through
 // its exported surface.
 func parseResolvePath(rest string) (repoType, repoID, revision, filename string, ok bool) {
-	const marker = "/resolve/"
-	idx := strings.Index(rest, marker)
-	if idx < 0 {
-		return "", "", "", "", false
-	}
-	headParts := strings.Split(rest[:idx], "/")
-	if len(headParts) < 2 {
-		return "", "", "", "", false
-	}
-	// Both repo-ID segments must be non-empty - see hubserver's copy for
-	// the "//resolve//0" case this rejects (found by fuzzing).
-	namespace, name := headParts[len(headParts)-2], headParts[len(headParts)-1]
-	if namespace == "" || name == "" {
-		return "", "", "", "", false
-	}
-	repoID = namespace + "/" + name
-	repoType = repoTypeFromPrefix(headParts[:len(headParts)-2])
-	tail := rest[idx+len(marker):]
-	slash := strings.Index(tail, "/")
-	if slash < 0 {
-		return "", "", "", "", false
-	}
-	revision = tail[:slash]
-	filename = tail[slash+1:]
-	if revision == "" || filename == "" {
-		return "", "", "", "", false
-	}
-	return repoType, repoID, revision, filename, true
+	return hubserver.ParseResolvePath(rest)
 }
 
-// repoTypeFromPrefix maps a resolve URL's leading segments (everything
-// before {namespace}/{name}) to a singular repo type. Models carry no
-// prefix at all; datasets and spaces carry exactly one pluralized
-// segment. Anything else (empty, or an unrecognised future prefix) falls
-// back to "model", matching huggingface_hub's own default repo_type.
-func repoTypeFromPrefix(prefix []string) string {
-	if len(prefix) == 0 {
-		return "model"
-	}
-	switch prefix[len(prefix)-1] {
-	case "datasets":
-		return "dataset"
-	case "spaces":
-		return "space"
-	default:
-		return "model"
-	}
-}
-
-// httpErrorJSON writes a JSON HTTP error, logging it at a level matching
-// its cause - same convention as hubserver.httpErrorJSON/casserver.
-// httpError: a 5xx (this proxy's own fault, or an upstream failure it's
-// relaying) is worth surfacing at Warn by default, while a 4xx (a client
-// protocol/input error, expected under normal operation) logs at Debug
-// only, so it doesn't spam the default log level.
 func httpErrorJSON(w http.ResponseWriter, msg string, code int) {
-	if code >= 500 {
-		slog.Warn("proxyhub: request failed", "status", code, "error", msg)
-	} else {
-		slog.Debug("proxyhub: request rejected", "status", code, "error", msg)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	if err := json.NewEncoder(w).Encode(map[string]string{"error": msg}); err != nil {
-		slog.Error("proxyhub: encode response", "error", err)
-	}
+	hubserver.HTTPErrorJSON(w, msg, code)
 }
 
 // writeUpstreamError maps err from an hfclient call onto the downstream

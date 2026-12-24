@@ -66,24 +66,23 @@ func (s *Store) PutDownloadUnchecked(ctx context.Context, r io.Reader, size int6
 	return s.putDownload(ctx, r, size, expected, true)
 }
 
-var freeParts = make(chan []byte, 16)
+var partBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, partSize)
+		return &b
+	},
+}
 
 func takePart(n int64) []byte {
 	if n == partSize {
-		select {
-		case b := <-freeParts:
-			return b
-		default:
-		}
+		return *partBufPool.Get().(*[]byte)
 	}
 	return make([]byte, n)
 }
 func freePart(b []byte) {
-	if len(b) == partSize {
-		select {
-		case freeParts <- b:
-		default:
-		}
+	if cap(b) == partSize {
+		b = b[:partSize]
+		partBufPool.Put(&b)
 	}
 }
 

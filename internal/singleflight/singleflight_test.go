@@ -23,7 +23,7 @@ func TestDoCoalescesConcurrentCalls(t *testing.T) {
 	for i := 0; i < n; i++ {
 		go func(idx int) {
 			defer wg.Done()
-			v, err, sh := g.Do("k", func() (string, error) {
+			v, err, sh := g.DoContext(t.Context(), "k", func(context.Context) (string, error) {
 				if calls.Add(1) == 1 {
 					close(started)
 				}
@@ -64,7 +64,7 @@ func TestDoSeparatesDifferentKeysAndPropagatesError(t *testing.T) {
 	var g Group[int]
 	wantErr := errors.New("boom")
 
-	_, err, _ := g.Do("err", func() (int, error) {
+	_, err, _ := g.DoContext(t.Context(), "err", func(context.Context) (int, error) {
 		return 0, wantErr
 	})
 	if !errors.Is(err, wantErr) {
@@ -72,7 +72,7 @@ func TestDoSeparatesDifferentKeysAndPropagatesError(t *testing.T) {
 	}
 
 	// After completion, subsequent calls execute again.
-	v, err, shared := g.Do("err", func() (int, error) {
+	v, err, shared := g.DoContext(t.Context(), "err", func(context.Context) (int, error) {
 		return 42, nil
 	})
 	if err != nil || v != 42 || shared {

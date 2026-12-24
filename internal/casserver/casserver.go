@@ -184,9 +184,6 @@ func (s *Server) markDirty() { s.dirty.Add(1) }
 // IsDirty reports whether any index changed since the last completed Snapshot.
 func (s *Server) IsDirty() bool { return s.dirty.Load() != s.savedGen.Load() }
 
-// Generation returns the current mutation generation counter.
-func (s *Server) Generation() uint64 { return s.dirty.Load() }
-
 func New(xorbs storage.Store) *Server {
 	s := &Server{
 		xorbs:            xorbs,

@@ -116,7 +116,7 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, e downloadEn
 	if partial {
 		n = end - start + 1
 	}
-	key := "blob-" + e.Digest
+	key := e.objectKey()
 	var body io.ReadCloser
 	if r.Method != http.MethodHead {
 		if partial {

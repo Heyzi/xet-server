@@ -26,9 +26,6 @@ func (s *Server) markDirty() { s.dirty.Add(1) }
 // IsDirty reports whether any repo/revision/file changed since the last Snapshot.
 func (s *Server) IsDirty() bool { return s.dirty.Load() != s.savedGen.Load() }
 
-// Generation returns the current mutation generation counter.
-func (s *Server) Generation() uint64 { return s.dirty.Load() }
-
 func (s *Server) IngestRepoInfo(repoType, repoID, revision string) {
 	rs := s.getOrCreateRepo(repoType, repoID)
 	rs.getOrCreateRevision(revision)

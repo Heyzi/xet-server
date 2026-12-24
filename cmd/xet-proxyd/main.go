@@ -38,7 +38,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -65,11 +64,7 @@ func main() {
 	cacheTTL := flag.Duration("cache-ttl", -1, "Hub metadata freshness window (-1 tries upstream first, then cached data)")
 	metadataCallTimeout := flag.Duration("metadata-call-timeout", 30*time.Second, "upstream timeout before cache fallback for repo-info, resolve and xet-token (0 disables timeout)")
 	upstreamHubURL := flag.String("upstream-hub-url", "", "the real Hub base URL this proxy relays to. Falls back to $HF_URL, then "+hfclient.DefaultHubURL+", if not passed - deliberately not $HF_ENDPOINT, which a downstream `hf` CLI instead sets to point AT this proxy's own -hub-addr")
-	defaultInterval := time.Minute
-	if strings.TrimSpace(os.Getenv("S3_BUCKET")) != "" {
-		defaultInterval = 15 * time.Second
-	}
-	snapshotInterval := flag.Duration("snapshot-interval", defaultInterval, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown)")
+	snapshotInterval := flag.Duration("snapshot-interval", time.Minute, "CAS and Hub checkpoint interval (0 saves only on graceful shutdown)")
 	authToken := flag.String("auth-token", "None", "local bearer token (None disables auth). Prefer $XET_PROXYD_AUTH_TOKEN to keep secrets out of process listings")
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "requests per second per source IP on both ports (0 disables rate limiting)")
 	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst size per source IP for -rate-limit-rps")
@@ -154,6 +149,20 @@ func main() {
 	hubSrv.UpstreamObserver = proxyMetrics.recordUpstream
 	proxyMetrics.hubStats = hubSrv.Stats
 	proxyMetrics.hubDownloadStats = hubSrv.DownloadStats
+	proxyMetrics.hubCatalogStats = func() (int, int, int64) {
+		revs := hubSrv.Embedded.ListCachedRevisions()
+		seen := make(map[string]struct{}, len(revs))
+		var files int
+		var totalBytes int64
+		for _, cr := range revs {
+			seen[cr.RepoID] = struct{}{}
+			files += cr.FileCount
+			if cr.SizeKnown {
+				totalBytes += cr.TotalSize
+			}
+		}
+		return len(seen), files, totalBytes
+	}
 
 	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
 		log.Fatalf("load Hub snapshot: %v", err)

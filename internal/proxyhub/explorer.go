@@ -30,12 +30,23 @@ type item struct {
 	Folder           bool
 }
 
+type catalogRow struct {
+	Repo      string
+	Rev       string
+	Link      string
+	Files     int
+	Size      string
+	totalSize int64
+}
+
 func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 	if !s.gate(w, r, auth.ScopeRead) {
 		return
 	}
 	q := r.URL.Query()
 	repo, rev, dir := strings.TrimSpace(q.Get("repo")), q.Get("rev"), q.Get("dir")
+	filter := strings.TrimSpace(q.Get("q"))
+	sortBy := q.Get("sort")
 	if id, ref, ok := strings.Cut(repo, "@"); ok {
 		repo, rev = id, ref
 	}
@@ -47,23 +58,97 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var rows []item
+	var catalog []catalogRow
+	var totalModels, totalFiles int
+	var totalBytes int64
+	var totalSizeKnown bool
 	link := func(repo, rev, dir string) string {
-		return "/?" + url.Values{"repo": {repo}, "rev": {rev}, "dir": {dir}}.Encode()
+		vals := url.Values{"repo": {repo}, "rev": {rev}}
+		if dir != "" {
+			vals.Set("dir", dir)
+		}
+		return "/?" + vals.Encode()
 	}
 	root := s.treeRoot(r)
 	if repo == "" {
 		s.dlMetrics.explorer[ExplorerOutcomeRoot].Add(1)
+		seen := map[string]bool{}
+		if s.Embedded != nil {
+			for _, cr := range s.Embedded.ListCachedRevisions() {
+				key := cr.RepoID + "@" + cr.Revision
+				seen[key] = true
+				sizeStr := "—"
+				if cr.SizeKnown {
+					sizeStr = fileSize(cr.TotalSize)
+				}
+				catalog = append(catalog, catalogRow{
+					Repo:      cr.RepoID,
+					Rev:       cr.Revision,
+					Link:      link(cr.RepoID, cr.Revision, ""),
+					Files:     cr.FileCount,
+					Size:      sizeStr,
+					totalSize: cr.TotalSize,
+				})
+				if cr.SizeKnown {
+					totalBytes += cr.TotalSize
+					totalSizeKnown = true
+				}
+				totalFiles += cr.FileCount
+			}
+		}
 		if root != "" {
 			owners, _ := os.ReadDir(root)
 			for _, owner := range owners {
 				models, _ := os.ReadDir(filepath.Join(root, owner.Name()))
 				for _, m := range models {
 					id := owner.Name() + "/" + m.Name()
-					if repoName.MatchString(id) {
-						rows = append(rows, item{id, link(id, rev, ""), "", true})
+					key := id + "@" + rev
+					if repoName.MatchString(id) && !seen[key] {
+						seen[key] = true
+						catalog = append(catalog, catalogRow{
+							Repo: id,
+							Rev:  rev,
+							Link: link(id, rev, ""),
+							Size: "—",
+						})
 					}
 				}
 			}
+		}
+		// Count unique models across all cached entries (before filter).
+		uniqueRepos := map[string]bool{}
+		for _, c := range catalog {
+			uniqueRepos[c.Repo] = true
+		}
+		totalModels = len(uniqueRepos)
+		if filter != "" {
+			needle := strings.ToLower(filter)
+			filtered := catalog[:0]
+			for _, c := range catalog {
+				if strings.Contains(strings.ToLower(c.Repo), needle) {
+					filtered = append(filtered, c)
+				}
+			}
+			catalog = filtered
+		}
+		if sortBy == "size" {
+			sort.Slice(catalog, func(i, j int) bool {
+				if catalog[i].totalSize != catalog[j].totalSize {
+					return catalog[i].totalSize > catalog[j].totalSize
+				}
+				if catalog[i].Repo != catalog[j].Repo {
+					return catalog[i].Repo < catalog[j].Repo
+				}
+				return catalog[i].Rev < catalog[j].Rev
+			})
+		} else {
+			sortBy = "name"
+			sort.Slice(catalog, func(i, j int) bool {
+				if catalog[i].Repo != catalog[j].Repo {
+					return catalog[i].Repo < catalog[j].Repo
+				}
+				return catalog[i].Rev < catalog[j].Rev
+			})
 		}
 	} else {
 		entries, err := s.browseTree(r, repo, rev, dir != "")
@@ -106,10 +191,42 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		}
 		parent = link(repo, rev, base)
 	}
+	totalSizeStr := "—"
+	if totalSizeKnown {
+		totalSizeStr = fileSize(totalBytes)
+	}
+	sortURL := func(mode string) string {
+		vals := url.Values{}
+		if filter != "" {
+			vals.Set("q", filter)
+		}
+		if mode != "" && mode != "name" {
+			vals.Set("sort", mode)
+		}
+		if enc := vals.Encode(); enc != "" {
+			return "/?" + enc
+		}
+		return "/"
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
-	explorerPage.Execute(w, map[string]any{"Repo": repo, "Rev": rev, "Dir": dir, "Parent": parent, "Rows": rows})
+	explorerPage.Execute(w, map[string]any{
+		"Repo":         repo,
+		"Rev":          rev,
+		"Dir":          dir,
+		"Parent":       parent,
+		"Rows":         rows,
+		"Catalog":      catalog,
+		"Filter":       filter,
+		"Sort":         sortBy,
+		"SortNameURL":  sortURL("name"),
+		"SortSizeURL":  sortURL("size"),
+		"TotalModels":  totalModels,
+		"TotalFiles":   totalFiles,
+		"TotalSize":    totalSizeStr,
+		"HasAnyCached": totalModels > 0,
+	})
 }
 
 func fileSize(n int64) string {

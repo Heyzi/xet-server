@@ -62,6 +62,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/casserver"
 	"github.com/guilt/xet-server/internal/hfclient"
@@ -194,18 +196,11 @@ func (s *Server) observeUpstream(kind string, start time.Time, err error) {
 	}
 }
 
-// SetAuthenticator gates this package's own handlers (see
-// authenticator's doc comment on why this package needs its own copy)
-// AND forwards to the embedded casserver.Server, so casserver's own
-// scope checks - the ones that actually run once a request is
-// delegated - stay in sync.
+// SetAuthenticator gates this package's own handlers. Embedded keeps
+// auth.NoAuth{} because every route delegated to it already passed
+// proxycas.requireScope, avoiding duplicate token checks on cache hits.
 func (s *Server) SetAuthenticator(a auth.Authenticator) {
 	s.authenticator.Store(&a)
-	// Embedded's setter rebuilds its route table, so that half must still
-	// be called before the embedded server starts serving (see
-	// casserver.Server.SetAuthenticator). This package's own gate is safe
-	// to update at runtime.
-	s.Embedded.SetAuthenticator(a)
 }
 
 // SetRateLimiter installs a per-source-IP rate limiter in front of
@@ -603,6 +598,25 @@ func (s *Server) handleUploadXorb(w http.ResponseWriter, r *http.Request) {
 // only as a side effect of a real shard upload/ingest, which this
 // package never receives one of independent from a real client's own
 // upload (see handleUploadShard).
+// relayCAS fetches a response from upstream using the per-request CAS
+// client and token-heal path, then streams it verbatim to w.
+func (s *Server) relayCAS(w http.ResponseWriter, r *http.Request, action string, fn func(*hfclient.CASClient, auth.CredentialHelper) (*http.Response, error)) {
+	cas, err := casClientFromContext(r)
+	if err != nil {
+		httpError(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
+		return fn(cas, cred)
+	})
+	if err != nil {
+		httpError(w, action+" from upstream: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	relayResponse(w, resp)
+}
+
 func (s *Server) handleChunkDedup(w http.ResponseWriter, r *http.Request) {
 	prefix := r.PathValue("prefix")
 	hexHash := r.PathValue("hash")
@@ -610,74 +624,46 @@ func (s *Server) handleChunkDedup(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "unsupported chunk-dedup prefix", http.StatusBadRequest)
 		return
 	}
-	cas, err := casClientFromContext(r)
-	if err != nil {
-		httpError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
+	s.relayCAS(w, r, "fetch chunk-dedup", func(cas *hfclient.CASClient, cred auth.CredentialHelper) (*http.Response, error) {
 		return cas.FetchChunkDedup(r.Context(), cred, prefix, hexHash)
 	})
-	if err != nil {
-		httpError(w, "fetch chunk-dedup from upstream: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	relayResponse(w, resp)
 }
 
 // relayXorbLive fetches hash directly from upstream and streams the
 // response straight to w - the -no-cache code path for GET.
 func (s *Server) relayXorbLive(w http.ResponseWriter, r *http.Request, prefix, hexHash string) {
-	cas, err := casClientFromContext(r)
-	if err != nil {
-		httpError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
+	s.relayCAS(w, r, "fetch xorb", func(cas *hfclient.CASClient, cred auth.CredentialHelper) (*http.Response, error) {
 		return cas.FetchXorb(r.Context(), cred, prefix, hexHash, r.Header.Get("Range"))
 	})
-	if err != nil {
-		httpError(w, "fetch xorb from upstream: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	relayResponse(w, resp)
 }
 
 // relayHeadXorbLive is relayXorbLive's HEAD counterpart - see
 // hfclient.CASClient.HeadXorb's doc comment for why this issues a real
 // upstream HEAD instead of a GET.
 func (s *Server) relayHeadXorbLive(w http.ResponseWriter, r *http.Request, prefix, hexHash string) {
-	cas, err := casClientFromContext(r)
-	if err != nil {
-		httpError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
+	s.relayCAS(w, r, "head xorb", func(cas *hfclient.CASClient, cred auth.CredentialHelper) (*http.Response, error) {
 		return cas.HeadXorb(r.Context(), cred, prefix, hexHash)
 	})
-	if err != nil {
-		httpError(w, "head xorb from upstream: "+err.Error(), http.StatusBadGateway)
-		return
+}
+
+func (s *Server) isXorbCached(ctx context.Context, hash merklehash.Hash) bool {
+	if !s.Embedded.HasXorbFooter(hash) {
+		return false
 	}
-	defer resp.Body.Close()
-	relayResponse(w, resp)
+	if !s.VerifyXorbBytesOnHit {
+		return true
+	}
+	has, err := s.Embedded.HasXorbBytes(ctx, hash)
+	return err == nil && has
 }
 
 // ensureXorbCached ensures hash's bytes and footer are present in the
 // embedded server, fetching+ingesting from upstream on a miss. Concurrent
 // misses for the same xorb are coalesced via singleflight.
 func (s *Server) ensureXorbCached(r *http.Request, hash merklehash.Hash) error {
-	if s.Embedded.HasXorbFooter(hash) {
-		if !s.VerifyXorbBytesOnHit {
-			s.xorbHits.Add(1)
-			return nil
-		}
-		if has, err := s.Embedded.HasXorbBytes(r.Context(), hash); err == nil && has {
-			s.xorbHits.Add(1)
-			return nil
-		}
+	if s.isXorbCached(r.Context(), hash) {
+		s.xorbHits.Add(1)
+		return nil
 	}
 	s.xorbMisses.Add(1)
 	cas, err := casClientFromContext(r)
@@ -685,11 +671,10 @@ func (s *Server) ensureXorbCached(r *http.Request, hash merklehash.Hash) error {
 		return err
 	}
 	_, err, shared := s.xorbFlight.DoContext(r.Context(), hash.Hex(), func(ctx context.Context) (struct{}, error) {
-		r := r.WithContext(ctx)
-		if s.Embedded.HasXorbFooter(hash) && !s.VerifyXorbBytesOnHit {
+		if s.isXorbCached(ctx, hash) {
 			return struct{}{}, nil
 		}
-		return struct{}{}, s.fetchAndIngestXorb(r, cas, hash)
+		return struct{}{}, s.fetchAndIngestXorb(r.WithContext(ctx), cas, hash)
 	})
 	if shared {
 		s.singleflightShared.Add(1)
@@ -781,13 +766,9 @@ var errPartialXorbCoverage = errors.New("proxycas: reconstruction fetch_info cov
 // and ensureFileReconCached responds by caching the exact cited slice as
 // a synthetic xorb rather than by failing the file.
 func (s *Server) cacheXorbFromFetchInfo(r *http.Request, hash merklehash.Hash, infos []reconwire.FetchInfoEntry) error {
-	if s.Embedded.HasXorbFooter(hash) {
-		if !s.VerifyXorbBytesOnHit {
-			return nil
-		}
-		if has, err := s.Embedded.HasXorbBytes(r.Context(), hash); err == nil && has {
-			return nil
-		}
+	if s.isXorbCached(r.Context(), hash) {
+		s.xorbHits.Add(1)
+		return nil
 	}
 	if len(infos) == 0 {
 		return s.ensureXorbCached(r, hash)
@@ -799,40 +780,50 @@ func (s *Server) cacheXorbFromFetchInfo(r *http.Request, hash merklehash.Hash, i
 		return errPartialXorbCoverage
 	}
 
+	s.xorbMisses.Add(1)
 	cas, err := casClientFromContext(r)
 	if err != nil {
 		return err
 	}
 
-	// Fetch the covered byte ranges concurrently (bounded) and concatenate
-	// in ascending offset order to recover the full (compressed) xorb.
-	ordered := append([]reconwire.FetchInfoEntry(nil), infos...)
-	sort.Slice(ordered, func(i, j int) bool { return ordered[i].URLRange.Start < ordered[j].URLRange.Start })
-
-	release, err := storage.AcquireTransfer(r.Context())
-	if err != nil {
-		return err
-	}
-	defer release()
-	parts, err := s.fetchPresignedRanges(r.Context(), cas, hash.Hex(), ordered)
-	if err != nil {
-		return err
-	}
-	// Range slices share one allocation in wire order.
-	buf := parts[0][:cap(parts[0])]
-	if err := s.ingestBytes(r.Context(), hash, buf); err != nil {
-		// A hash mismatch here means the cited ranges started at chunk 0
-		// but still stopped short of the xorb's end - a partial slice
-		// that merely looked complete to the structural check above.
-		// Same expected condition as errPartialXorbCoverage, just only
-		// detectable after hashing, so report it as such rather than as
-		// a hard ingest failure.
-		if errors.Is(err, casserver.ErrXorbHashMismatch) {
-			return errPartialXorbCoverage
+	_, err, shared := s.xorbFlight.DoContext(r.Context(), hash.Hex(), func(ctx context.Context) (struct{}, error) {
+		if s.isXorbCached(ctx, hash) {
+			return struct{}{}, nil
 		}
-		return fmt.Errorf("ingest xorb %s: %w", hash.Hex(), err)
+		// Fetch the covered byte ranges concurrently (bounded) and concatenate
+		// in ascending offset order to recover the full (compressed) xorb.
+		ordered := append([]reconwire.FetchInfoEntry(nil), infos...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].URLRange.Start < ordered[j].URLRange.Start })
+
+		release, err := storage.AcquireTransfer(ctx)
+		if err != nil {
+			return struct{}{}, err
+		}
+		defer release()
+		parts, err := s.fetchPresignedRanges(ctx, cas, hash.Hex(), ordered)
+		if err != nil {
+			return struct{}{}, err
+		}
+		// Range slices share one allocation in wire order.
+		buf := parts[0][:cap(parts[0])]
+		if err := s.ingestBytes(ctx, hash, buf); err != nil {
+			// A hash mismatch here means the cited ranges started at chunk 0
+			// but still stopped short of the xorb's end - a partial slice
+			// that merely looked complete to the structural check above.
+			// Same expected condition as errPartialXorbCoverage, just only
+			// detectable after hashing, so report it as such rather than as
+			// a hard ingest failure.
+			if errors.Is(err, casserver.ErrXorbHashMismatch) {
+				return struct{}{}, errPartialXorbCoverage
+			}
+			return struct{}{}, fmt.Errorf("ingest xorb %s: %w", hash.Hex(), err)
+		}
+		return struct{}{}, nil
+	})
+	if shared {
+		s.singleflightShared.Add(1)
 	}
-	return nil
+	return err
 }
 
 // fetchPresignedRanges downloads ordered presigned byte ranges with
@@ -887,43 +878,25 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 		}
 		return nil
 	}
-	if workers == 1 {
+	if len(entries) == 1 {
 		if err := fetchOne(0, entries[0]); err != nil {
 			return nil, err
 		}
 		return parts, nil
 	}
-	jobs := make(chan int, len(entries))
-	for i := range entries {
-		jobs <- i
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(workers)
+	ctx = gctx
+	for i, info := range entries {
+		idx, entry := i, info
+		g.Go(func() error {
+			return fetchOne(idx, entry)
+		})
 	}
-	close(jobs)
-	var firstErr error
-	var errOnce sync.Once
-	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				if err := fetchOne(idx, entries[idx]); err != nil {
-					errOnce.Do(func() {
-						firstErr = err
-						cancel()
-					})
-					return
-				}
-			}
-		}()
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return parts, ctx.Err()
+	return parts, nil
 }
 
 // cachePartialGroup caches one contiguous chunk group that a file's
@@ -1264,20 +1237,9 @@ func (s *Server) handleReconstructionCommon(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) relayReconstructionLive(w http.ResponseWriter, r *http.Request, fileIDHex string, v2 bool) {
-	cas, err := casClientFromContext(r)
-	if err != nil {
-		httpError(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
+	s.relayCAS(w, r, "fetch reconstruction", func(cas *hfclient.CASClient, cred auth.CredentialHelper) (*http.Response, error) {
 		return cas.FetchReconstruction(r.Context(), cred, fileIDHex, r.Header.Get("Range"), v2)
 	})
-	if err != nil {
-		httpError(w, "fetch reconstruction from upstream: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-	relayResponse(w, resp)
 }
 
 // ensureFileReconCached returns found=true if fileID's complete
@@ -1406,50 +1368,17 @@ func (s *Server) fetchAndCacheFileRecon(r *http.Request, fileID merklehash.Hash)
 		return nil
 	}
 
-	workers := maxXorbPrefetchConcurrency
-	if len(order) < workers {
-		workers = len(order)
+	g, gctx := errgroup.WithContext(r.Context())
+	g.SetLimit(maxXorbPrefetchConcurrency)
+	workerReq := r.WithContext(gctx)
+	for _, hashHex := range order {
+		h := hashHex
+		g.Go(func() error {
+			return cacheOne(workerReq, h)
+		})
 	}
-	if workers <= 1 {
-		for _, hashHex := range order {
-			if err := cacheOne(r, hashHex); err != nil {
-				return false, err
-			}
-		}
-	} else {
-		workCtx, cancel := context.WithCancel(r.Context())
-		defer cancel()
-		workerReq := r.WithContext(workCtx)
-		jobs := make(chan string, len(order))
-		for _, hashHex := range order {
-			jobs <- hashHex
-		}
-		close(jobs)
-		var firstErr error
-		var errOnce sync.Once
-		var wg sync.WaitGroup
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for hashHex := range jobs {
-					if workCtx.Err() != nil {
-						return
-					}
-					if err := cacheOne(workerReq, hashHex); err != nil {
-						errOnce.Do(func() {
-							firstErr = err
-							cancel()
-						})
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return false, firstErr
-		}
+	if err := g.Wait(); err != nil {
+		return false, err
 	}
 
 	s.Embedded.IngestFileRecon(fileID, entries)

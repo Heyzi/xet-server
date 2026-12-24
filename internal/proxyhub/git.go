@@ -43,9 +43,16 @@ func (s *Server) gitRequest(w http.ResponseWriter, r *http.Request) bool {
 	}
 	var body io.Reader = r.Body
 	scope := auth.ScopeRead
+	isLFSBatch := lfs && r.Method == "POST" && strings.HasSuffix(p, "/objects/batch")
+	if lfs && !isLFSBatch && r.Method != "GET" && r.Method != "HEAD" {
+		scope = auth.ScopeWrite
+	}
+	if !s.gate(w, r, scope) {
+		return true
+	}
 	var batch map[string]json.RawMessage
 	var operation string
-	if lfs && r.Method == "POST" && strings.HasSuffix(p, "/objects/batch") {
+	if isLFSBatch {
 		data, err := readHubWriteBody(w, r)
 		if err != nil {
 			return true
@@ -55,7 +62,9 @@ func (s *Server) gitRequest(w http.ResponseWriter, r *http.Request) bool {
 			return true
 		}
 		if operation != "download" {
-			scope = auth.ScopeWrite
+			if !s.requireScope(w, r, auth.ScopeWrite) {
+				return true
+			}
 		} else if s.downloads != nil && !s.NoCache {
 			// Request the standard LFS bridge even when git-xet is installed.
 			batch["transfers"] = json.RawMessage(`["basic"]`)
@@ -63,11 +72,6 @@ func (s *Server) gitRequest(w http.ResponseWriter, r *http.Request) bool {
 			r.ContentLength = int64(len(data))
 		}
 		body = bytes.NewReader(data)
-	} else if lfs && r.Method != "GET" && r.Method != "HEAD" {
-		scope = auth.ScopeWrite
-	}
-	if !s.gate(w, r, scope) {
-		return true
 	}
 	gitKind := GitKindLFSOther
 	if discovery {
@@ -209,7 +213,7 @@ func (s *Server) localAction(r *http.Request, o *batchObject, offline bool) {
 		for k, v := range action.Header {
 			a.headers.Set(k, v)
 		}
-		if origin, _ := url.Parse(s.Hub.HubBaseURL); origin != nil && u.Host == origin.Host && u.Scheme == origin.Scheme && a.headers.Get("Authorization") == "" && !o.Authenticated {
+		if s.hubOrigin != nil && u.Host == s.hubOrigin.Host && u.Scheme == s.hubOrigin.Scheme && a.headers.Get("Authorization") == "" && !o.Authenticated {
 			a.headers.Set("Authorization", r.Header.Get("Authorization"))
 		}
 	}

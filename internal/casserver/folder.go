@@ -286,24 +286,45 @@ func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xor
 		return xorbformat.FooterV1{}, 0, false
 	}
 	defer rc.Close()
-	// DeriveFooter needs a seekable ReaderAt; stage to a temp file like
-	// IngestXorb does rather than hold a whole xorb in memory.
-	tmp, err := os.CreateTemp("", "xet-xorb-footer-*")
-	if err != nil {
-		slog.Warn("stage xorb for footer derivation", "xorb", hash.Hex(), "error", err)
-		return xorbformat.FooterV1{}, 0, false
+	// fsstore.Get already returns *os.File, which satisfies both interfaces
+	// without copying up to 64 MiB to a temp file.
+	type readAtSeeker interface {
+		io.ReadSeeker
+		io.ReaderAt
 	}
-	defer os.Remove(tmp.Name())
-	defer tmp.Close()
-	size, err := copyWithPool(tmp, rc)
-	if err != nil {
-		slog.Warn("read stored xorb to derive its footer", "xorb", hash.Hex(), "error", err)
-		return xorbformat.FooterV1{}, 0, false
+	var (
+		src  readAtSeeker
+		size int64
+	)
+	if rs, ok := rc.(readAtSeeker); ok {
+		var sErr error
+		size, sErr = rs.Seek(0, io.SeekEnd)
+		if sErr != nil {
+			return xorbformat.FooterV1{}, 0, false
+		}
+		if _, sErr = rs.Seek(0, io.SeekStart); sErr != nil {
+			return xorbformat.FooterV1{}, 0, false
+		}
+		src = rs
+	} else {
+		tmp, err := os.CreateTemp("", "xet-xorb-footer-*")
+		if err != nil {
+			slog.Warn("stage xorb for footer derivation", "xorb", hash.Hex(), "error", err)
+			return xorbformat.FooterV1{}, 0, false
+		}
+		defer os.Remove(tmp.Name())
+		defer tmp.Close()
+		size, err = copyWithPool(tmp, rc)
+		if err != nil {
+			slog.Warn("read stored xorb to derive its footer", "xorb", hash.Hex(), "error", err)
+			return xorbformat.FooterV1{}, 0, false
+		}
+		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+			return xorbformat.FooterV1{}, 0, false
+		}
+		src = tmp
 	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return xorbformat.FooterV1{}, 0, false
-	}
-	footer, computed, err := xorbformat.DeriveFooter(tmp)
+	footer, computed, err := xorbformat.DeriveFooter(src)
 	if err != nil || computed != hash {
 		// A half-synced xorb hashes wrong or does not parse; treat it
 		// as absent until the sync completes.

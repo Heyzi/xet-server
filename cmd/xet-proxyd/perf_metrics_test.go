@@ -79,7 +79,7 @@ func TestMetricsHandlerExposesCacheUpstreamAndS3Metrics(t *testing.T) {
 		`xet_proxy_upstream_requests_total{kind="cas_xorb"}`,
 		`xet_proxy_s3_requests_total{op="get"}`,
 		`xet_proxy_snapshot_dirty_skipped_total`,
-		`go_memstats_heap_inuse_bytes`,
+		`go_memstats_alloc_bytes`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q", want)

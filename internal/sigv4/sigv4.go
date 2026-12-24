@@ -68,10 +68,14 @@ func (s *Signer) SignRequest(req *http.Request, payloadHash string, t time.Time)
 	canonicalHeaders := fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", host, payloadHash, date)
 	const signedHeaders = "host;x-amz-content-sha256;x-amz-date"
 
+	var query string
+	if req.URL.RawQuery != "" {
+		query = canonicalQueryString(req.URL.Query())
+	}
 	canonicalRequest := strings.Join([]string{
 		req.Method,
 		canonicalURI(req.URL.Path),
-		canonicalQueryString(req.URL.Query()),
+		query,
 		canonicalHeaders,
 		signedHeaders,
 		payloadHash,
@@ -194,11 +198,7 @@ func canonicalURI(path string) string {
 	if path == "" {
 		return "/"
 	}
-	segments := strings.Split(path, "/")
-	for i, seg := range segments {
-		segments[i] = uriEncode(seg, true)
-	}
-	return strings.Join(segments, "/")
+	return uriEncode(path, false)
 }
 
 // canonicalQueryString URI-encodes and sorts query parameters per SigV4

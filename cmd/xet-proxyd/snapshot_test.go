@@ -159,7 +159,7 @@ func TestNewXorbStoreNormalizesPrefix(t *testing.T) {
 	if snaps.Prefix != "xet/snapshots/" || !snaps.VirtualHost {
 		t.Fatalf("unexpected snapshot prefix=%q virtualHost=%v", snaps.Prefix, snaps.VirtualHost)
 	}
-	if got := s3ObjectURL(snaps, "cas.json"); got != "https://my-bucket.obs.example.com/xet/snapshots/cas.json" {
+	if got := snaps.ObjectURL("cas.json"); got != "https://my-bucket.obs.example.com/xet/snapshots/cas.json" {
 		t.Fatalf("unexpected virtual-host URL %q", got)
 	}
 }

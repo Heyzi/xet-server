@@ -599,6 +599,18 @@ func (rs *repoState) getRevision(revision string) (*revisionState, bool) {
 	return v, ok
 }
 
+func SplitRepoPath(rest string) (repoType, repoID string, tail []string, ok bool) {
+	return splitRepoPath(rest)
+}
+
+func ParseResolvePath(rest string) (repoType, repoID, revision, filename string, ok bool) {
+	return parseResolvePath(rest)
+}
+
+func HTTPErrorJSON(w http.ResponseWriter, msg string, code int) {
+	httpErrorJSON(w, msg, code)
+}
+
 // httpErrorJSON writes a JSON error response and logs it at a level
 // matching its cause - see casserver.httpError's comment for why 5xx and
 // 4xx are split between Warn and Debug.

@@ -18,7 +18,7 @@ import (
 	"context"
 	"log/slog"
 	"sort"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guilt/xet-server/internal/storage"
@@ -75,9 +75,8 @@ type Sweeper struct {
 	Budget   int64
 	Interval time.Duration
 
-	mu              sync.Mutex
-	evictionsTotal  int64
-	bytesFreedTotal int64
+	evictionsTotal  atomic.Int64
+	bytesFreedTotal atomic.Int64
 }
 
 // New creates a Sweeper. budgetBytes <= 0 means unlimited (Run becomes a
@@ -136,10 +135,8 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 		sw.Registry.ForgetKey(c.Key)
 		total -= c.Size
 
-		sw.mu.Lock()
-		sw.evictionsTotal++
-		sw.bytesFreedTotal += c.Size
-		sw.mu.Unlock()
+		sw.evictionsTotal.Add(1)
+		sw.bytesFreedTotal.Add(c.Size)
 
 		slog.Info("eviction: evicted blob", "key", c.Key, "reason", "over storage budget",
 			"bytesFreed", c.Size, "lastAccess", c.LastAccess, "totalBytesAfter", total)
@@ -153,11 +150,9 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 
 // Stats returns the Sweeper's cumulative eviction counters.
 func (sw *Sweeper) Stats() Stats {
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
 	return Stats{
 		BudgetBytes:     sw.Budget,
-		EvictionsTotal:  sw.evictionsTotal,
-		BytesFreedTotal: sw.bytesFreedTotal,
+		EvictionsTotal:  sw.evictionsTotal.Load(),
+		BytesFreedTotal: sw.bytesFreedTotal.Load(),
 	}
 }

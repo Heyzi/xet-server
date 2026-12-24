@@ -130,12 +130,6 @@ func (s *Server) handlePreupload(w http.ResponseWriter, r *http.Request, repoTyp
 // real Hub's response unchanged (preupload's negotiated modes, commit's
 // commit-URL/OID payload) so real clients see exactly what the real Hub
 // returned.
-// relayHubResponse copies an upstream response's status, headers, and
-// body to w verbatim - the transparent-relay counterpart to
-// writeUpstreamError, used by the write-path handlers that forward the
-// real Hub's response unchanged (preupload's negotiated modes, commit's
-// commit-URL/OID payload) so real clients see exactly what the real Hub
-// returned.
 func relayHubResponse(w http.ResponseWriter, resp *http.Response) {
 	for k, vs := range resp.Header {
 		for _, v := range vs {

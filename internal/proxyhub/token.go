@@ -85,7 +85,8 @@ func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetTok
 		// user data - withholding it under -no-cache would leave
 		// UpstreamCASBaseURL permanently unanswered, 503ing every CAS
 		// request even though every Hub call is still relayed live.
-		s.casURLCache.Set(casURLCacheKey, tok.CasURL)
+		u := tok.CasURL
+		s.casURL.Store(&u)
 	}
 
 	// Remember which credential minted this access token so a later
@@ -114,8 +115,11 @@ func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetTok
 // argument to Get is inert here; -1 makes that explicit rather than
 // implying s.CacheTTL is meaningfully in play.
 func (s *Server) UpstreamCASBaseURL() (string, bool) {
-	value, present, _ := s.casURLCache.Get(casURLCacheKey, -1)
-	return value, present
+	p := s.casURL.Load()
+	if p == nil {
+		return "", false
+	}
+	return *p, true
 }
 
 // fetchTokenCache is the xet-token-specific cache policy. It is stricter
@@ -234,7 +238,8 @@ func (s *Server) FreshXetTokenFor(ctx context.Context, presentedToken string) (s
 	// serves the fresh value) and the upstream CAS URL routing state.
 	s.xetTokenCache.Set(rec.cacheKey, fresh)
 	if fresh.CasURL != "" {
-		s.casURLCache.Set(casURLCacheKey, fresh.CasURL)
+		u := fresh.CasURL
+		s.casURL.Store(&u)
 	}
 	s.recordAccessToken(fresh.AccessToken, rec)
 	return fresh.AccessToken, true

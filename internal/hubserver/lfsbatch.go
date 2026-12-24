@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/guilt/xet-server/internal/auth"
+	"github.com/guilt/xet-server/internal/merklehash"
 )
 
 // lfsBatchRequest is the git-lfs Batch API request (docs/api/batch.md).
@@ -198,22 +199,18 @@ func (s *Server) handleLFSBatch(w http.ResponseWriter, r *http.Request, repo aut
 
 // objectStored reports whether the CAS can serve oid: a shard declared
 // this SHA-256 and the reconstruction it maps to is known.
-func (s *Server) objectStored(oid string) (size int64, ok bool) {
+func (s *Server) objectStored(oid string) (xetHash merklehash.Hash, size int64, ok bool) {
 	xetHash, known := s.CAS.XetHashForSHA256(oid)
 	if !known {
-		return 0, false
+		return merklehash.Hash{}, 0, false
 	}
-	return s.CAS.FileSize(xetHash)
+	size, ok = s.CAS.FileSize(xetHash)
+	return xetHash, size, ok
 }
 
-// missingXorbCount is how many of oid's xorbs this replica lacks; 0 for
-// a file that can be served now (or one the CAS cannot even find, which
-// objectStored already reported).
-func (s *Server) missingXorbCount(ctx context.Context, oid string) int {
-	xetHash, known := s.CAS.XetHashForSHA256(oid)
-	if !known {
-		return 0
-	}
+// missingXorbCount is how many of xetHash's xorbs this replica lacks; 0 for
+// a file that can be served now.
+func (s *Server) missingXorbCount(ctx context.Context, xetHash merklehash.Hash) int {
 	missing, err := s.CAS.MissingXorbs(ctx, xetHash)
 	if err != nil {
 		return 0
@@ -295,7 +292,7 @@ func (s *Server) fillUploadBatch(resp *lfsBatchResponse, req *lfsBatchRequest, r
 		switch {
 		case !isLFSOID(obj.OID) || obj.Size < 0:
 			out.Error = &lfsObjectError{Code: http.StatusUnprocessableEntity, Message: "oid must be a lowercase hex SHA-256 and size non-negative"}
-		case func() bool { _, stored := s.objectStored(obj.OID); return stored }():
+		case func() bool { _, _, stored := s.objectStored(obj.OID); return stored }():
 			// Already here: no actions, and git-lfs skips the transfer.
 		case !xet:
 			out.Error = &lfsObjectError{Code: http.StatusUnprocessableEntity,
@@ -334,10 +331,10 @@ func (s *Server) fillDownloadBatch(r *http.Request, resp *lfsBatchResponse, req 
 			resp.Objects = append(resp.Objects, out)
 			continue
 		}
-		size, stored := s.objectStored(obj.OID)
+		xetHash, size, stored := s.objectStored(obj.OID)
 		var missing int
 		if stored {
-			missing = s.missingXorbCount(r.Context(), obj.OID)
+			missing = s.missingXorbCount(r.Context(), xetHash)
 		}
 		switch {
 		case !stored:

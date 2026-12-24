@@ -147,40 +147,11 @@ func (l *Limiter) pruneShard(sh *shard, now time.Time) {
 	}
 }
 
-// RetryAfterSeconds estimates how many seconds until key's bucket has at
-// least one token again, for a 429 response's Retry-After header.
-func (l *Limiter) RetryAfterSeconds(key string) int {
-	sh := l.shardFor(key)
-	sh.mu.Lock()
-	b, ok := sh.buckets[key]
-	sh.mu.Unlock()
-	if !ok || l.RefillPerSecond <= 0 {
-		return 1
-	}
-	deficit := 1 - b.tokens
-	if deficit <= 0 {
-		return 0
-	}
-	seconds := deficit / l.RefillPerSecond
-	if seconds < 1 {
-		return 1
-	}
-	return int(seconds) + 1
-}
-
 // AllowRequest reports whether r's source IP may proceed right now
-// (consuming one token if so) - the same check Middleware applies
-// inline, exposed for a caller (proxyhub.Server.gate) that needs to gate
-// a request without wrapping it in an http.Handler.
-func (l *Limiter) AllowRequest(r *http.Request) bool {
-	return l.Allow(sourceIP(r))
-}
-
-// RetryAfterSecondsForRequest is RetryAfterSeconds keyed by r's own
-// source IP - see AllowRequest's doc comment for why this exists
-// alongside Middleware.
-func (l *Limiter) RetryAfterSecondsForRequest(r *http.Request) int {
-	return l.RetryAfterSeconds(sourceIP(r))
+// (consuming one token if so), and when rejected returns the estimated
+// Retry-After duration in seconds - computed under the same shard lock.
+func (l *Limiter) AllowRequest(r *http.Request) (allowed bool, retryAfter int) {
+	return l.allowOrRetryAfter(sourceIP(r))
 }
 
 // Middleware wraps next so that requests exceeding the per-source-IP rate
