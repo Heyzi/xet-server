@@ -106,8 +106,13 @@ func decompressBlockInto(src []byte, dst []byte) (int, error) {
 			return di, ErrOutputTooSmall
 		}
 		copyStart := di - offset
-		for i := 0; i < matchLen; i++ {
-			dst[di+i] = dst[copyStart+i]
+		if offset >= matchLen {
+			copy(dst[di:di+matchLen], dst[copyStart:copyStart+matchLen])
+		} else {
+			copied := copy(dst[di:di+offset], dst[copyStart:copyStart+offset])
+			for copied < matchLen {
+				copied += copy(dst[di+copied:di+matchLen], dst[di:di+copied])
+			}
 		}
 		di += matchLen
 	}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -74,14 +75,25 @@ func (s *Store) path(key string) string {
 	return filepath.Join(s.Root, key[:2], key[2:4], key)
 }
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256*1024)
+		return &b
+	},
+}
+
 // LinkFile publishes a complete immutable file without copying it. The caller
 // can remove the staging name after this returns.
 func (s *Store) LinkFile(key, staged string) error {
 	dst := s.path(key)
-	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-		return err
+	err := os.Link(staged, dst)
+	if os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0755); mkErr != nil {
+			return mkErr
+		}
+		err = os.Link(staged, dst)
 	}
-	if err := os.Link(staged, dst); err != nil && !os.IsExist(err) {
+	if err != nil && !os.IsExist(err) {
 		return err
 	}
 	return nil
@@ -116,15 +128,20 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64) (w
 		return false, nil
 	}
 	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false, err
-	}
 	f, err := os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	if os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return false, mkErr
+		}
+		f, err = os.CreateTemp(dir, filepath.Base(p)+".tmp-*")
+	}
 	if err != nil {
 		return false, err
 	}
 	tmp := f.Name()
-	n, copyErr := io.Copy(f, io.LimitReader(r, size))
+	bp := copyBufPool.Get().(*[]byte)
+	n, copyErr := io.CopyBuffer(f, io.LimitReader(r, size), *bp)
+	copyBufPool.Put(bp)
 	closeErr := f.Close()
 	if copyErr == nil && closeErr != nil {
 		copyErr = closeErr
@@ -204,6 +221,9 @@ func (s *Store) Get(_ context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (s *Store) GetRange(_ context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length < 0 {
+		return nil, storage.ErrSizeMismatch
+	}
 	f, err := s.openBlob(key)
 	if err != nil {
 		if os.IsNotExist(err) {

@@ -244,10 +244,12 @@ func retrySnapshot(ctx context.Context, opName string, op func(context.Context) 
 			proxyMetrics.snapshotPutRetry.Add(1)
 		}
 		slog.Warn("retrying snapshot transfer", "op", opName, "error", err)
+		timer := time.NewTimer(time.Second << i)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
-		case <-time.After(time.Second << i):
+		case <-timer.C:
 		}
 	}
 }

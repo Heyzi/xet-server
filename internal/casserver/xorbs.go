@@ -239,6 +239,11 @@ func (s *Server) handleFetchXorb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.xorbMu.Lock()
+	if _, stillKnown := s.xorbRawLength[hash]; !stillKnown {
+		s.xorbMu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
 	s.xorbLastAccess[hash] = time.Now()
 	s.xorbInFlight[hash]++
 	s.xorbMu.Unlock()

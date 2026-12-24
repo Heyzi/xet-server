@@ -37,7 +37,6 @@ func (d *downloadCache) begin(path string) (lease, downloadEntry) {
 	}
 	sh := d.shard(path)
 	sh.Lock()
-	defer sh.Unlock()
 	if sh.active == nil {
 		sh.active = make(map[string]*generation)
 		sh.hot = make(map[string]downloadEntry)
@@ -49,10 +48,17 @@ func (d *downloadCache) begin(path string) (lease, downloadEntry) {
 	}
 	g.users++
 	e, ok := sh.hot[path]
+	sh.Unlock()
 	if !ok {
 		e = readEntry(path)
 		if e.Digest != "" {
-			sh.remember(path, e)
+			sh.Lock()
+			if sh.active[path] == g {
+				if _, already := sh.hot[path]; !already {
+					sh.remember(path, e)
+				}
+			}
+			sh.Unlock()
 		}
 	}
 	return lease{sh, path, g}, e
@@ -93,6 +99,22 @@ func (l lease) valid() bool {
 }
 
 func (l lease) publish(ctx context.Context, e downloadEntry, persist bool) error {
+	var tmp string
+	if persist {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		tmp, err = writeIndexTemp(l.path, e)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if tmp != "" {
+				os.Remove(tmp)
+			}
+		}()
+	}
 	l.shard.Lock()
 	defer l.shard.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -102,9 +124,10 @@ func (l lease) publish(ctx context.Context, e downloadEntry, persist bool) error
 		return &hfclient.StatusError{Status: http.StatusForbidden}
 	}
 	if persist {
-		if err := writeIndex(l.path, e); err != nil {
+		if err := os.Rename(tmp, l.path); err != nil {
 			return err
 		}
+		tmp = ""
 	} else if current, ok := l.shard.hot[l.path]; ok && current.Digest != e.Digest {
 		return nil
 	}
@@ -118,9 +141,9 @@ func (d *downloadCache) invalidate(path string) bool {
 	}
 	sh := d.shard(path)
 	sh.Lock()
-	defer sh.Unlock()
 	delete(sh.active, path)
 	delete(sh.hot, path)
+	sh.Unlock()
 	return os.Remove(path) == nil
 }
 

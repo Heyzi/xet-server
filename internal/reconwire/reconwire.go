@@ -233,17 +233,29 @@ func forEachClippedTerm(
 // the V1 response - the exact logic casserver.handleReconstructionV1's
 // loop used to contain inline.
 func BuildV1(entries []shardformat.FileDataSequenceEntry, rangeStart, rangeEnd int64, lookupFooter FooterLookup, fetchURL FetchURLBuilder) (ResponseV1, error) {
-	resp := ResponseV1{FetchInfo: make(map[string][]FetchInfoEntry)}
+	resp := ResponseV1{
+		Terms:     make([]Term, 0, len(entries)),
+		FetchInfo: make(map[string][]FetchInfoEntry),
+	}
+	fetchURLByXorb := make(map[merklehash.Hash]string)
+	hexByXorb := make(map[merklehash.Hash]string)
 
 	err := forEachClippedTerm(entries, rangeStart, rangeEnd, lookupFooter, &resp.OffsetIntoFirstRange,
 		func(t Term) { resp.Terms = append(resp.Terms, t) },
 		func(e shardformat.FileDataSequenceEntry, physStart, physEnd int64) error {
-			url, err := fetchURL(e.XorbHash)
-			if err != nil {
-				return fmt.Errorf("build fetch URL: %w", err)
+			u, ok := fetchURLByXorb[e.XorbHash]
+			if !ok {
+				var err error
+				u, err = fetchURL(e.XorbHash)
+				if err != nil {
+					return fmt.Errorf("build fetch URL: %w", err)
+				}
+				fetchURLByXorb[e.XorbHash] = u
+				hexByXorb[e.XorbHash] = e.XorbHash.Hex()
 			}
-			resp.FetchInfo[e.XorbHash.Hex()] = append(resp.FetchInfo[e.XorbHash.Hex()], FetchInfoEntry{
-				URL:      url,
+			xorbHex := hexByXorb[e.XorbHash]
+			resp.FetchInfo[xorbHex] = append(resp.FetchInfo[xorbHex], FetchInfoEntry{
+				URL:      u,
 				URLRange: ByteRange{Start: physStart, End: physEnd - 1},
 				Range:    IndexRange{Start: e.ChunkIndexStart, End: e.ChunkIndexEnd},
 			})

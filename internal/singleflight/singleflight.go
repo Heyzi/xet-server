@@ -39,14 +39,16 @@ func (g *Group[V]) DoContext(ctx context.Context, key string, fn func(context.Co
 		c = &call[V]{done: make(chan struct{}), cancel: cancel}
 		g.m[key] = c
 		go func() {
-			defer cancel()
+			defer func() {
+				cancel()
+				g.mu.Lock()
+				if g.m[key] == c {
+					delete(g.m, key)
+				}
+				close(c.done)
+				g.mu.Unlock()
+			}()
 			c.val, c.err = fn(work)
-			g.mu.Lock()
-			if g.m[key] == c {
-				delete(g.m, key)
-			}
-			close(c.done)
-			g.mu.Unlock()
 		}()
 	}
 	c.waiters++
@@ -55,13 +57,17 @@ func (g *Group[V]) DoContext(ctx context.Context, key string, fn func(context.Co
 	case <-c.done:
 		return c.val, c.err, shared
 	case <-ctx.Done():
+		var cancel context.CancelFunc
 		g.mu.Lock()
 		c.waiters--
 		if c.waiters == 0 && g.m[key] == c {
 			delete(g.m, key)
-			c.cancel()
+			cancel = c.cancel
 		}
 		g.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		return v, ctx.Err(), shared
 	}
 }

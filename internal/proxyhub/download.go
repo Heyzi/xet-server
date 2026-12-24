@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guilt/xet-server/internal/hfclient"
@@ -22,6 +23,19 @@ import (
 	"github.com/guilt/xet-server/internal/storage/fsstore"
 	"github.com/guilt/xet-server/internal/storage/s3store"
 )
+
+var downloadCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256*1024)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bp := downloadCopyBufPool.Get().(*[]byte)
+	defer downloadCopyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
 
 type downloadCache struct {
 	store   storage.Store
@@ -130,7 +144,7 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, e downloadEn
 		w.WriteHeader(206)
 	}
 	if body != nil {
-		written, _ := io.CopyN(w, body, n)
+		written, _ := copyPooled(w, io.LimitReader(body, n))
 		if written > 0 {
 			s.dlMetrics.bytesCacheRead.Add(uint64(written))
 		}
@@ -285,7 +299,7 @@ func (s *Server) downloadWithSource(w http.ResponseWriter, r *http.Request, a *l
 	}
 	if path == "" || resp.StatusCode != 200 || r.Method != http.MethodGet || resp.Header.Get("Content-Range") != "" {
 		w.WriteHeader(resp.StatusCode)
-		n, _ := io.Copy(w, resp.Body)
+		n, _ := copyPooled(w, resp.Body)
 		if n > 0 {
 			s.dlMetrics.bytesUpstreamPassthrough.Add(uint64(n))
 		}
@@ -359,7 +373,7 @@ func (s *Server) saveDownload(r *http.Request, resp *http.Response, a *lfsAction
 	if stream != nil {
 		dst = io.MultiWriter(stream, dst)
 	}
-	n, err := io.Copy(dst, resp.Body)
+	n, err := copyPooled(dst, resp.Body)
 	if n > 0 {
 		s.dlMetrics.bytesUpstreamCached.Add(uint64(n))
 	}
@@ -400,20 +414,32 @@ func transient(err error) bool {
 	return !errors.As(err, &status) || status.Status >= 500
 }
 
-func writeIndex(path string, v any) error {
+func writeIndexTemp(path string, v any) (string, error) {
 	f, err := os.CreateTemp(filepath.Dir(path), ".index-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer os.Remove(f.Name())
 	err = json.NewEncoder(f).Encode(v)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
+func writeIndex(path string, v any) error {
+	tmp, err := writeIndexTemp(path, v)
+	if err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func entryFor(resp *http.Response, key, digest string, n int64) downloadEntry {

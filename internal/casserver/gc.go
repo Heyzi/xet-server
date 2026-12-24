@@ -198,19 +198,31 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 	// progress (xorbs and shard uploaded, git ref not yet moved, so no
 	// keep list can name its OID yet): every file it describes is live,
 	// and the shard itself is left alone.
+	dir := s.ShardDir()
 	s.chunkDedupMu.RLock()
 	hashes := make([]merklehash.Hash, 0, len(s.shardBodies))
 	bodies := make(map[merklehash.Hash][]byte, len(s.shardBodies))
-	recent := make(map[merklehash.Hash]bool)
-	now := time.Now()
+	indexedAt := make(map[merklehash.Hash]time.Time, len(s.shardBodies))
 	for h, b := range s.shardBodies {
 		hashes = append(hashes, h)
 		bodies[h] = b
-		if now.Sub(s.shardAge(h)) < opts.Grace {
+		indexedAt[h] = s.shardIndexedAt[h]
+	}
+	s.chunkDedupMu.RUnlock()
+
+	recent := make(map[merklehash.Hash]bool)
+	now := time.Now()
+	for _, h := range hashes {
+		t := indexedAt[h]
+		if dir != "" {
+			if info, err := os.Stat(filepath.Join(dir, h.Hex())); err == nil && info.ModTime().After(t) {
+				t = info.ModTime()
+			}
+		}
+		if now.Sub(t) < opts.Grace {
 			recent[h] = true
 		}
 	}
-	s.chunkDedupMu.RUnlock()
 	sort.Slice(hashes, func(i, j int) bool { return bytes.Compare(hashes[i][:], hashes[j][:]) < 0 })
 	for h := range recent {
 		shard, err := shardformat.ReadShard(bytes.NewReader(bodies[h]))
@@ -305,35 +317,68 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 	}
 
 	if !opts.DryRun {
-		// --- rebuild the index from the surviving shards -------------
-		s.fileReconMu.Lock()
-		s.sha256Mu.Lock()
-		s.chunkDedupMu.Lock()
-		s.fileRecon = make(map[merklehash.Hash][]shardformat.FileDataSequenceEntry, len(keptRecon))
-		s.sha256ToXet = make(map[string]merklehash.Hash)
-		s.chunkHashToShard = make(map[merklehash.Hash]merklehash.Hash)
-		s.shardBodies = make(map[merklehash.Hash][]byte, len(survivors))
-		s.xorbToShard = make(map[merklehash.Hash]merklehash.Hash)
-		for _, h := range obsolete {
-			delete(s.shardIndexedAt, h)
-		}
-		s.chunkDedupMu.Unlock()
-		s.sha256Mu.Unlock()
-		s.fileReconMu.Unlock()
+		// --- rebuild the index locally, then swap atomically ----------
+		newFileRecon := make(map[merklehash.Hash][]shardformat.FileDataSequenceEntry, len(keptRecon))
+		newSHA256ToXet := make(map[string]merklehash.Hash)
+		newChunkHashToShard := make(map[merklehash.Hash]merklehash.Hash)
+		newShardBodies := make(map[merklehash.Hash][]byte, len(survivors))
+		newXorbToShard := make(map[merklehash.Hash]merklehash.Hash)
+		indexedAtNow := time.Now()
 		for _, sv := range survivors {
-			if err := s.indexShard(sv.body, sv.hash); err != nil {
+			shard, err := shardformat.ReadShard(bytes.NewReader(sv.body))
+			if err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("shard %s: re-index: %v", sv.hash.Hex(), err))
+				continue
+			}
+			for _, f := range shard.Files {
+				newFileRecon[f.Header.FileHash] = f.Entries
+				if f.MetadataExt != nil {
+					newSHA256ToXet[f.MetadataExt.SHA256.Hex()] = f.Header.FileHash
+				}
+			}
+			if _, exists := newShardBodies[sv.hash]; !exists {
+				newShardBodies[sv.hash] = sv.body
+			}
+			for _, x := range shard.Xorbs {
+				if _, exists := newXorbToShard[x.Header.XorbHash]; !exists {
+					newXorbToShard[x.Header.XorbHash] = sv.hash
+				}
+				for _, c := range x.Chunks {
+					if _, exists := newChunkHashToShard[c.ChunkHash]; !exists {
+						newChunkHashToShard[c.ChunkHash] = sv.hash
+					}
+				}
 			}
 		}
 		// A live file no shard describes (one fed through
 		// IngestFileRecon) keeps its entries.
-		s.fileReconMu.Lock()
 		for f, entries := range keptRecon {
-			if _, ok := s.fileRecon[f]; !ok {
-				s.fileRecon[f] = entries
+			if _, ok := newFileRecon[f]; !ok {
+				newFileRecon[f] = entries
 			}
 		}
+		s.fileReconMu.Lock()
+		s.sha256Mu.Lock()
+		s.chunkDedupMu.Lock()
+		s.fileRecon = newFileRecon
+		s.sha256ToXet = newSHA256ToXet
+		s.chunkHashToShard = newChunkHashToShard
+		s.shardBodies = newShardBodies
+		s.xorbToShard = newXorbToShard
+		for _, h := range obsolete {
+			delete(s.shardIndexedAt, h)
+		}
+		for _, sv := range survivors {
+			if _, exists := s.shardIndexedAt[sv.hash]; !exists {
+				s.shardIndexedAt[sv.hash] = indexedAtNow
+			}
+		}
+		s.chunkDedupMu.Unlock()
+		s.sha256Mu.Unlock()
 		s.fileReconMu.Unlock()
+		if len(obsolete) > 0 || len(report.Errors) == 0 {
+			s.markDirty()
+		}
 		if dir := s.ShardDir(); dir != "" {
 			for _, h := range obsolete {
 				if err := os.Remove(filepath.Join(dir, h.Hex())); err != nil && !os.IsNotExist(err) {
@@ -378,6 +423,18 @@ func (s *Server) Collect(ctx context.Context, opts GCOptions) (GCReport, error) 
 		return report, fmt.Errorf("casserver: gc: enumerate xorbs: %w", err)
 	}
 	for _, v := range victims {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		s.xorbMu.RLock()
+		last := s.xorbLastAccess[v.hash]
+		inFlight := s.xorbInFlight[v.hash] > 0
+		s.xorbMu.RUnlock()
+		if inFlight || time.Since(last) < opts.Grace {
+			report.XorbsDeferred++
+			report.XorbsDeferredBytes += v.size
+			continue
+		}
 		if !opts.DryRun {
 			if err := deleter.Delete(ctx, v.key); err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("xorb %s: delete: %v", v.key, err))

@@ -89,6 +89,9 @@ func New(store Store, registry Registry, budgetBytes int64, interval time.Durati
 // Run blocks, sweeping every Interval until ctx is canceled. Intended to
 // be started in its own goroutine.
 func (sw *Sweeper) Run(ctx context.Context) {
+	if sw.Interval <= 0 {
+		return
+	}
 	ticker := time.NewTicker(sw.Interval)
 	defer ticker.Stop()
 	for {
@@ -120,6 +123,9 @@ func (sw *Sweeper) sweepOnce(ctx context.Context) {
 	})
 
 	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return
+		}
 		if total <= sw.Budget {
 			break
 		}

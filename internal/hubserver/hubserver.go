@@ -536,9 +536,15 @@ func extractRepoIDBefore(rest, suffix string) string {
 // (with an implicit "main" revision already present) on first touch.
 func (s *Server) getOrCreateRepo(repoType, repoID string) *repoState {
 	key := repoKey{repoType: repoType, repoID: repoID}
+	s.mu.RLock()
+	rs, ok := s.repos[key]
+	s.mu.RUnlock()
+	if ok {
+		return rs
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rs, ok := s.repos[key]
+	rs, ok = s.repos[key]
 	if !ok {
 		rs = &repoState{
 			revisions: map[string]*revisionState{defaultRevision: newRevisionState()},
@@ -563,9 +569,15 @@ func (rs *repoState) getOrCreateRevision(revision string) *revisionState {
 	if revision == "" {
 		revision = defaultRevision
 	}
+	rs.mu.RLock()
+	v, ok := rs.revisions[revision]
+	rs.mu.RUnlock()
+	if ok {
+		return v
+	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	v, ok := rs.revisions[revision]
+	v, ok = rs.revisions[revision]
 	if !ok {
 		v = newRevisionState()
 		rs.revisions[revision] = v

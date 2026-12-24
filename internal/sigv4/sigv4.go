@@ -17,8 +17,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const upperHexDigits = "0123456789ABCDEF"
 
 const (
 	Algorithm       = "AWS4-HMAC-SHA256"
@@ -36,6 +39,10 @@ type Signer struct {
 	SecretKey string
 	Region    string
 	Service   string // "s3"
+
+	keyMu           sync.RWMutex
+	cachedDateStamp string
+	cachedSigning   [sha256.Size]byte
 }
 
 func New(accessKey, secretKey, region, service string) *Signer {
@@ -135,12 +142,32 @@ func (s *Signer) PresignURL(method, rawURL string, expirySeconds int, t time.Tim
 
 // signingSignature derives the SigV4 signing key for dateStamp and HMACs
 // stringToSign with it.
-func (s *Signer) signingSignature(dateStamp, stringToSign string) []byte {
+func (s *Signer) signingKey(dateStamp string) [sha256.Size]byte {
+	s.keyMu.RLock()
+	if s.cachedDateStamp == dateStamp {
+		k := s.cachedSigning
+		s.keyMu.RUnlock()
+		return k
+	}
+	s.keyMu.RUnlock()
+
 	kDate := hmacSHA256([]byte("AWS4"+s.SecretKey), []byte(dateStamp))
 	kRegion := hmacSHA256(kDate, []byte(s.Region))
 	kService := hmacSHA256(kRegion, []byte(s.Service))
 	kSigning := hmacSHA256(kService, []byte(terminationTag))
-	return hmacSHA256(kSigning, []byte(stringToSign))
+	var out [sha256.Size]byte
+	copy(out[:], kSigning)
+
+	s.keyMu.Lock()
+	s.cachedDateStamp = dateStamp
+	s.cachedSigning = out
+	s.keyMu.Unlock()
+	return out
+}
+
+func (s *Signer) signingSignature(dateStamp, stringToSign string) []byte {
+	kSigning := s.signingKey(dateStamp)
+	return hmacSHA256(kSigning[:], []byte(stringToSign))
 }
 
 func hmacSHA256(key, data []byte) []byte {
@@ -203,13 +230,27 @@ func canonicalQueryString(q url.Values) string {
 // left untouched (used when encoding an already-slash-delimited path as a
 // whole rather than per segment).
 func uriEncode(s string, encodeSlash bool) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !isUnreservedByte(c) && (encodeSlash || c != '/') {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s) + 8)
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if isUnreservedByte(c) || (!encodeSlash && c == '/') {
 			b.WriteByte(c)
 		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
+			b.WriteByte('%')
+			b.WriteByte(upperHexDigits[c>>4])
+			b.WriteByte(upperHexDigits[c&0x0F])
 		}
 	}
 	return b.String()

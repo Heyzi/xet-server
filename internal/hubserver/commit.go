@@ -42,10 +42,11 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 	rs := s.getOrCreateRepo(repoType, repoID)
 	vs := rs.getOrCreateRevision(revision)
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	scanner := bufio.NewScanner(r.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 
-	var fileCount int
+	var pending []*fileRef
 	for scanner.Scan() {
 		line := scanner.Bytes()
 		slog.Debug("commit line", "repoID", repoID, "revision", revision, "raw", string(line))
@@ -60,19 +61,17 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 		if cl.Key != "lfsFile" {
 			continue
 		}
-		vs.mu.Lock()
-		vs.files[cl.Value.Path] = &fileRef{
+		pending = append(pending, &fileRef{
 			Path:      cl.Value.Path,
 			SHA256Hex: cl.Value.OID,
 			Size:      cl.Value.Size,
-		}
-		vs.mu.Unlock()
-		fileCount++
+		})
 	}
 	if err := scanner.Err(); err != nil {
 		httpErrorJSON(w, "read commit body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	fileCount := len(pending)
 	slog.Debug("commit parsed", "repoID", repoID, "revision", revision, "fileCount", fileCount)
 
 	oid, err := randomCommitOID()
@@ -82,9 +81,13 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 	}
 
 	vs.mu.Lock()
+	for _, ref := range pending {
+		vs.files[ref.Path] = ref
+	}
 	vs.commitOID = oid
 	vs.commitSeen = true
 	vs.mu.Unlock()
+	s.markDirty()
 
 	writeJSON(w, commitResponse{
 		CommitOID: oid,

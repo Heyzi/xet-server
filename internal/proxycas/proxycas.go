@@ -576,7 +576,7 @@ func (s *Server) handleUploadXorb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode == http.StatusOK && !s.NoCache {
 		// A failed ingest is non-fatal here: the upload to upstream
@@ -1178,7 +1178,7 @@ func (s *Server) handleUploadShard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode == http.StatusOK && !s.NoCache {
 		// A failed ingest is non-fatal here for the same reason as
@@ -1369,14 +1369,14 @@ func (s *Server) fetchAndCacheFileRecon(r *http.Request, fileID merklehash.Hash)
 		byHash[term.Hash] = append(byHash[term.Hash], termSlot{idx: i, term: term})
 	}
 
-	cacheOne := func(hashHex string) error {
+	cacheOne := func(req *http.Request, hashHex string) error {
 		slots := byHash[hashHex]
 		xorbHash, err := merklehash.FromHex(hashHex)
 		if err != nil {
 			return fmt.Errorf("reconstruction for %s: invalid xorb hash %q: %w", fileIDHex, hashHex, err)
 		}
 		infos := wire.FetchInfo[hashHex]
-		if err := s.cacheXorbFromFetchInfo(r, xorbHash, infos); err != nil {
+		if err := s.cacheXorbFromFetchInfo(req, xorbHash, infos); err != nil {
 			if !errors.Is(err, errPartialXorbCoverage) {
 				return fmt.Errorf("cache xorb %s referenced by %s: %w", hashHex, fileIDHex, err)
 			}
@@ -1385,7 +1385,7 @@ func (s *Server) fetchAndCacheFileRecon(r *http.Request, fileID merklehash.Hash)
 			// fetch_info group as a synthetic xorb under its own hash
 			// and rewrite the terms that fall inside it. This is what
 			// makes dataset/dense-repo handoffs complete offline.
-			if perr := s.fillPartialGroups(r, xorbHash, hashHex, slots, infos, entries); perr != nil {
+			if perr := s.fillPartialGroups(req, xorbHash, hashHex, slots, infos, entries); perr != nil {
 				if errors.Is(perr, errPartialXorbCoverage) {
 					slog.Debug("proxycas: file not cacheable, fetch_info does not cover every term",
 						"file_id", fileIDHex, "xorb", hashHex)
@@ -1412,11 +1412,14 @@ func (s *Server) fetchAndCacheFileRecon(r *http.Request, fileID merklehash.Hash)
 	}
 	if workers <= 1 {
 		for _, hashHex := range order {
-			if err := cacheOne(hashHex); err != nil {
+			if err := cacheOne(r, hashHex); err != nil {
 				return false, err
 			}
 		}
 	} else {
+		workCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		workerReq := r.WithContext(workCtx)
 		jobs := make(chan string, len(order))
 		for _, hashHex := range order {
 			jobs <- hashHex
@@ -1424,20 +1427,19 @@ func (s *Server) fetchAndCacheFileRecon(r *http.Request, fileID merklehash.Hash)
 		close(jobs)
 		var firstErr error
 		var errOnce sync.Once
-		var stop atomic.Bool
 		var wg sync.WaitGroup
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				for hashHex := range jobs {
-					if stop.Load() {
+					if workCtx.Err() != nil {
 						return
 					}
-					if err := cacheOne(hashHex); err != nil {
+					if err := cacheOne(workerReq, hashHex); err != nil {
 						errOnce.Do(func() {
 							firstErr = err
-							stop.Store(true)
+							cancel()
 						})
 						return
 					}

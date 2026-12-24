@@ -154,9 +154,18 @@ func (s *Server) ScanShards(ctx context.Context) (added int, err error) {
 	s.folder.mu.Unlock()
 	// Oldest first, so on a cold start the index grows in upload order
 	// and "first shard to reference a chunk wins" stays stable across
-	// replicas.
-	sort.Slice(entries, func(i, j int) bool { return entryModTime(entries[i]).Before(entryModTime(entries[j])) })
-	for _, e := range entries {
+	// replicas. Pre-fetch mtimes once to avoid O(N log N) stat calls.
+	type timedEntry struct {
+		entry os.DirEntry
+		mtime time.Time
+	}
+	timed := make([]timedEntry, len(entries))
+	for i, e := range entries {
+		timed[i] = timedEntry{entry: e, mtime: entryModTime(e)}
+	}
+	sort.Slice(timed, func(i, j int) bool { return timed[i].mtime.Before(timed[j].mtime) })
+	for _, te := range timed {
+		e := te.entry
 		if err := ctx.Err(); err != nil {
 			return added, err
 		}
@@ -286,7 +295,7 @@ func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xor
 	}
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
-	size, err := io.Copy(tmp, rc)
+	size, err := copyWithPool(tmp, rc)
 	if err != nil {
 		slog.Warn("read stored xorb to derive its footer", "xorb", hash.Hex(), "error", err)
 		return xorbformat.FooterV1{}, 0, false

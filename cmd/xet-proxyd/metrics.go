@@ -258,10 +258,19 @@ func instrumentHandler(port string, next http.Handler) http.Handler {
 	})
 }
 
+var metricsBufPool = sync.Pool{
+	New: func() any {
+		var b bytes.Buffer
+		b.Grow(8192)
+		return &b
+	},
+}
+
 func metricsHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var b bytes.Buffer
-		b.Grow(4096)
+		b := metricsBufPool.Get().(*bytes.Buffer)
+		b.Reset()
+		defer metricsBufPool.Put(b)
 
 		now := time.Now()
 		s3Enabled := 0
@@ -274,109 +283,109 @@ func metricsHandler() http.HandlerFunc {
 		}
 
 		// Service state
-		fmt.Fprintf(&b, "# HELP xet_proxy_up Always 1 while the proxy is serving.\n# TYPE xet_proxy_up gauge\nxet_proxy_up 1\n")
-		fmt.Fprintf(&b, "# HELP xet_proxy_start_time_seconds Unix start time of the proxy process.\n# TYPE xet_proxy_start_time_seconds gauge\nxet_proxy_start_time_seconds %d\n", proxyMetrics.startTime.Unix())
-		fmt.Fprintf(&b, "# HELP xet_proxy_uptime_seconds Process uptime in seconds.\n# TYPE xet_proxy_uptime_seconds gauge\nxet_proxy_uptime_seconds %.3f\n", now.Sub(proxyMetrics.startTime).Seconds())
-		fmt.Fprintf(&b, "# HELP xet_proxy_s3_enabled 1 if S3/OBS backend is enabled.\n# TYPE xet_proxy_s3_enabled gauge\nxet_proxy_s3_enabled %d\n", s3Enabled)
+		fmt.Fprintf(b, "# HELP xet_proxy_up Always 1 while the proxy is serving.\n# TYPE xet_proxy_up gauge\nxet_proxy_up 1\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_start_time_seconds Unix start time of the proxy process.\n# TYPE xet_proxy_start_time_seconds gauge\nxet_proxy_start_time_seconds %d\n", proxyMetrics.startTime.Unix())
+		fmt.Fprintf(b, "# HELP xet_proxy_uptime_seconds Process uptime in seconds.\n# TYPE xet_proxy_uptime_seconds gauge\nxet_proxy_uptime_seconds %.3f\n", now.Sub(proxyMetrics.startTime).Seconds())
+		fmt.Fprintf(b, "# HELP xet_proxy_s3_enabled 1 if S3/OBS backend is enabled.\n# TYPE xet_proxy_s3_enabled gauge\nxet_proxy_s3_enabled %d\n", s3Enabled)
 
 		// HTTP traffic
-		fmt.Fprintf(&b, "# HELP xet_proxy_http_requests_in_flight Current number of active HTTP requests.\n# TYPE xet_proxy_http_requests_in_flight gauge\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_requests_in_flight Current number of active HTTP requests.\n# TYPE xet_proxy_http_requests_in_flight gauge\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
-			fmt.Fprintf(&b, "xet_proxy_http_requests_in_flight{port=%q} %d\n", pm.name, pm.inFlight.Load())
+			fmt.Fprintf(b, "xet_proxy_http_requests_in_flight{port=%q} %d\n", pm.name, pm.inFlight.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_http_requests_total Total HTTP requests handled.\n# TYPE xet_proxy_http_requests_total counter\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_requests_total Total HTTP requests handled.\n# TYPE xet_proxy_http_requests_total counter\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
 			for mi, method := range methodLabels {
 				for ci, class := range classLabels {
 					if v := pm.requests[mi][ci].Load(); v > 0 {
-						fmt.Fprintf(&b, "xet_proxy_http_requests_total{port=%q,method=%q,status_class=%q} %d\n", pm.name, method, class, v)
+						fmt.Fprintf(b, "xet_proxy_http_requests_total{port=%q,method=%q,status_class=%q} %d\n", pm.name, method, class, v)
 					}
 				}
 			}
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_http_errors_total Total HTTP requests returning 4xx/5xx.\n# TYPE xet_proxy_http_errors_total counter\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_errors_total Total HTTP requests returning 4xx/5xx.\n# TYPE xet_proxy_http_errors_total counter\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
-			fmt.Fprintf(&b, "xet_proxy_http_errors_total{port=%q} %d\n", pm.name, pm.errors.Load())
+			fmt.Fprintf(b, "xet_proxy_http_errors_total{port=%q} %d\n", pm.name, pm.errors.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_http_response_bytes_total Total HTTP response body bytes sent.\n# TYPE xet_proxy_http_response_bytes_total counter\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_response_bytes_total Total HTTP response body bytes sent.\n# TYPE xet_proxy_http_response_bytes_total counter\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
-			fmt.Fprintf(&b, "xet_proxy_http_response_bytes_total{port=%q} %d\n", pm.name, pm.bytes.Load())
+			fmt.Fprintf(b, "xet_proxy_http_response_bytes_total{port=%q} %d\n", pm.name, pm.bytes.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_http_request_duration_seconds HTTP request latency histogram.\n# TYPE xet_proxy_http_request_duration_seconds histogram\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_http_request_duration_seconds HTTP request latency histogram.\n# TYPE xet_proxy_http_request_duration_seconds histogram\n")
 		for _, pm := range []*portMetrics{proxyMetrics.cas, proxyMetrics.hub} {
 			var count uint64
 			for i, bound := range durationBuckets {
 				count += pm.histBuckets[i].Load()
-				fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"%g\"} %d\n", pm.name, bound, count)
+				fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"%g\"} %d\n", pm.name, bound, count)
 			}
 			count += pm.histBuckets[len(durationBuckets)].Load()
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"+Inf\"} %d\n", pm.name, count)
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_sum{port=%q} %.6f\n", pm.name, time.Duration(pm.histNanos.Load()).Seconds())
-			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, count)
+			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_bucket{port=%q,le=\"+Inf\"} %d\n", pm.name, count)
+			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_sum{port=%q} %.6f\n", pm.name, time.Duration(pm.histNanos.Load()).Seconds())
+			fmt.Fprintf(b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, count)
 		}
 
 		// Cache & singleflight
 		if proxyMetrics.casStats != nil {
 			cs := proxyMetrics.casStats()
-			fmt.Fprintf(&b, "# HELP xet_proxy_cache_hits_total Total cache hits.\n# TYPE xet_proxy_cache_hits_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"cas_xorb\"} %d\n", cs.XorbHits)
-			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"cas_recon\"} %d\n", cs.ReconHits)
-			fmt.Fprintf(&b, "# HELP xet_proxy_cache_misses_total Total cache misses.\n# TYPE xet_proxy_cache_misses_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"cas_xorb\"} %d\n", cs.XorbMisses)
-			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
-			fmt.Fprintf(&b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
-			fmt.Fprintf(&b, "# HELP xet_proxy_cas_xorb_serves_total Total xorb fetches served by delivery mode.\n# TYPE xet_proxy_cas_xorb_serves_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"stream\"} %d\n", cs.XorbServesStream)
-			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"presign\"} %d\n", cs.XorbServesPresign)
-			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"presign_error\"} %d\n", cs.XorbServesPresignErr)
-			fmt.Fprintf(&b, "# HELP xet_proxy_singleflight_shared_total Total duplicate in-flight requests coalesced.\n# TYPE xet_proxy_singleflight_shared_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
+			fmt.Fprintf(b, "# HELP xet_proxy_cache_hits_total Total cache hits.\n# TYPE xet_proxy_cache_hits_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_xorb\"} %d\n", cs.XorbHits)
+			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"cas_recon\"} %d\n", cs.ReconHits)
+			fmt.Fprintf(b, "# HELP xet_proxy_cache_misses_total Total cache misses.\n# TYPE xet_proxy_cache_misses_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_xorb\"} %d\n", cs.XorbMisses)
+			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
+			fmt.Fprintf(b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
+			fmt.Fprintf(b, "# HELP xet_proxy_cas_xorb_serves_total Total xorb fetches served by delivery mode.\n# TYPE xet_proxy_cas_xorb_serves_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"stream\"} %d\n", cs.XorbServesStream)
+			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign\"} %d\n", cs.XorbServesPresign)
+			fmt.Fprintf(b, "xet_proxy_cas_xorb_serves_total{mode=\"presign_error\"} %d\n", cs.XorbServesPresignErr)
+			fmt.Fprintf(b, "# HELP xet_proxy_singleflight_shared_total Total duplicate in-flight requests coalesced.\n# TYPE xet_proxy_singleflight_shared_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
 		}
 		if proxyMetrics.hubStats != nil {
 			hs := proxyMetrics.hubStats()
-			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"hub\"} %d\n", hs.Hits)
-			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"hub\"} %d\n", hs.Misses)
-			fmt.Fprintf(&b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
-			fmt.Fprintf(&b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
-			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
+			fmt.Fprintf(b, "xet_proxy_cache_hits_total{layer=\"hub\"} %d\n", hs.Hits)
+			fmt.Fprintf(b, "xet_proxy_cache_misses_total{layer=\"hub\"} %d\n", hs.Misses)
+			fmt.Fprintf(b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
+			fmt.Fprintf(b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
+			fmt.Fprintf(b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
 		}
 		if proxyMetrics.hubDownloadStats != nil {
-			writeDownloadMetrics(&b, proxyMetrics.hubDownloadStats())
+			writeDownloadMetrics(b, proxyMetrics.hubDownloadStats())
 		}
 
 		// Upstream calls
-		writeOpMetrics(&b, "xet_proxy_upstream", "kind", &proxyMetrics.upstreamMu, proxyMetrics.upstreamOps)
+		writeOpMetrics(b, "xet_proxy_upstream", "kind", &proxyMetrics.upstreamMu, proxyMetrics.upstreamOps)
 		// S3 operations
-		writeOpMetrics(&b, "xet_proxy_s3", "op", &proxyMetrics.s3Mu, proxyMetrics.s3Ops)
+		writeOpMetrics(b, "xet_proxy_s3", "op", &proxyMetrics.s3Mu, proxyMetrics.s3Ops)
 
 		// Snapshots
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_dirty_skipped_total Total snapshot cycles skipped because state was clean.\n# TYPE xet_proxy_snapshot_dirty_skipped_total counter\n")
-		fmt.Fprintf(&b, "xet_proxy_snapshot_dirty_skipped_total %d\n", proxyMetrics.snapshotDirtySkipped.Load())
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_cycle_ok 1 if the last snapshot cycle succeeded for all targets.\n# TYPE xet_proxy_snapshot_last_cycle_ok gauge\nxet_proxy_snapshot_last_cycle_ok %d\n", cycleOK)
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_cycle_timestamp_seconds Unix timestamp of the last snapshot cycle.\n# TYPE xet_proxy_snapshot_last_cycle_timestamp_seconds gauge\nxet_proxy_snapshot_last_cycle_timestamp_seconds %d\n", proxyMetrics.snapshotCycleTS.Load())
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_retries_total Total snapshot transfer retries.\n# TYPE xet_proxy_snapshot_retries_total counter\n")
-		fmt.Fprintf(&b, "xet_proxy_snapshot_retries_total{op=\"get\"} %d\n", proxyMetrics.snapshotGetRetry.Load())
-		fmt.Fprintf(&b, "xet_proxy_snapshot_retries_total{op=\"put\"} %d\n", proxyMetrics.snapshotPutRetry.Load())
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_dirty_skipped_total Total snapshot cycles skipped because state was clean.\n# TYPE xet_proxy_snapshot_dirty_skipped_total counter\n")
+		fmt.Fprintf(b, "xet_proxy_snapshot_dirty_skipped_total %d\n", proxyMetrics.snapshotDirtySkipped.Load())
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_last_cycle_ok 1 if the last snapshot cycle succeeded for all targets.\n# TYPE xet_proxy_snapshot_last_cycle_ok gauge\nxet_proxy_snapshot_last_cycle_ok %d\n", cycleOK)
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_last_cycle_timestamp_seconds Unix timestamp of the last snapshot cycle.\n# TYPE xet_proxy_snapshot_last_cycle_timestamp_seconds gauge\nxet_proxy_snapshot_last_cycle_timestamp_seconds %d\n", proxyMetrics.snapshotCycleTS.Load())
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_retries_total Total snapshot transfer retries.\n# TYPE xet_proxy_snapshot_retries_total counter\n")
+		fmt.Fprintf(b, "xet_proxy_snapshot_retries_total{op=\"get\"} %d\n", proxyMetrics.snapshotGetRetry.Load())
+		fmt.Fprintf(b, "xet_proxy_snapshot_retries_total{op=\"put\"} %d\n", proxyMetrics.snapshotPutRetry.Load())
 
 		proxyMetrics.snapMu.RLock()
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_saves_total Total snapshot save outcomes by target.\n# TYPE xet_proxy_snapshot_saves_total counter\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_saves_total Total snapshot save outcomes by target.\n# TYPE xet_proxy_snapshot_saves_total counter\n")
 		for name, t := range proxyMetrics.snapTargets {
-			fmt.Fprintf(&b, "xet_proxy_snapshot_saves_total{target=%q,result=\"ok\"} %d\n", name, t.okTotal.Load())
-			fmt.Fprintf(&b, "xet_proxy_snapshot_saves_total{target=%q,result=\"skipped\"} %d\n", name, t.skippedTotal.Load())
-			fmt.Fprintf(&b, "xet_proxy_snapshot_saves_total{target=%q,result=\"error\"} %d\n", name, t.errorTotal.Load())
+			fmt.Fprintf(b, "xet_proxy_snapshot_saves_total{target=%q,result=\"ok\"} %d\n", name, t.okTotal.Load())
+			fmt.Fprintf(b, "xet_proxy_snapshot_saves_total{target=%q,result=\"skipped\"} %d\n", name, t.skippedTotal.Load())
+			fmt.Fprintf(b, "xet_proxy_snapshot_saves_total{target=%q,result=\"error\"} %d\n", name, t.errorTotal.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_success_timestamp_seconds Unix timestamp of last successful snapshot.\n# TYPE xet_proxy_snapshot_last_success_timestamp_seconds gauge\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_last_success_timestamp_seconds Unix timestamp of last successful snapshot.\n# TYPE xet_proxy_snapshot_last_success_timestamp_seconds gauge\n")
 		for name, t := range proxyMetrics.snapTargets {
-			fmt.Fprintf(&b, "xet_proxy_snapshot_last_success_timestamp_seconds{target=%q} %d\n", name, t.lastSuccessTS.Load())
+			fmt.Fprintf(b, "xet_proxy_snapshot_last_success_timestamp_seconds{target=%q} %d\n", name, t.lastSuccessTS.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_size_bytes Size of the latest serialized snapshot file in bytes.\n# TYPE xet_proxy_snapshot_last_size_bytes gauge\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_last_size_bytes Size of the latest serialized snapshot file in bytes.\n# TYPE xet_proxy_snapshot_last_size_bytes gauge\n")
 		for name, t := range proxyMetrics.snapTargets {
-			fmt.Fprintf(&b, "xet_proxy_snapshot_last_size_bytes{target=%q} %d\n", name, t.lastSizeBytes.Load())
+			fmt.Fprintf(b, "xet_proxy_snapshot_last_size_bytes{target=%q} %d\n", name, t.lastSizeBytes.Load())
 		}
-		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_duration_seconds Duration of the latest snapshot save/upload cycle.\n# TYPE xet_proxy_snapshot_last_duration_seconds gauge\n")
+		fmt.Fprintf(b, "# HELP xet_proxy_snapshot_last_duration_seconds Duration of the latest snapshot save/upload cycle.\n# TYPE xet_proxy_snapshot_last_duration_seconds gauge\n")
 		for name, t := range proxyMetrics.snapTargets {
-			fmt.Fprintf(&b, "xet_proxy_snapshot_last_duration_seconds{target=%q} %.6f\n", name, math.Float64frombits(t.lastDurBits.Load()))
+			fmt.Fprintf(b, "xet_proxy_snapshot_last_duration_seconds{target=%q} %.6f\n", name, math.Float64frombits(t.lastDurBits.Load()))
 		}
 		proxyMetrics.snapMu.RUnlock()
 
@@ -398,12 +407,12 @@ func metricsHandler() http.HandlerFunc {
 		}
 		heapInuse := val(0)
 		heapSys := val(0) + val(1) + val(2)
-		fmt.Fprintf(&b, "# HELP go_goroutines Number of goroutines currently existing.\n# TYPE go_goroutines gauge\ngo_goroutines %d\n", runtime.NumGoroutine())
-		fmt.Fprintf(&b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", heapInuse)
-		fmt.Fprintf(&b, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n# TYPE go_memstats_heap_inuse_bytes gauge\ngo_memstats_heap_inuse_bytes %d\n", heapInuse)
-		fmt.Fprintf(&b, "# HELP go_memstats_heap_sys_bytes Number of heap bytes obtained from system.\n# TYPE go_memstats_heap_sys_bytes gauge\ngo_memstats_heap_sys_bytes %d\n", heapSys)
-		fmt.Fprintf(&b, "# HELP go_memstats_sys_bytes Number of bytes obtained from system.\n# TYPE go_memstats_sys_bytes gauge\ngo_memstats_sys_bytes %d\n", val(3))
-		fmt.Fprintf(&b, "# HELP go_gc_cycles_total Total number of completed GC cycles.\n# TYPE go_gc_cycles_total counter\ngo_gc_cycles_total %d\n", val(4))
+		fmt.Fprintf(b, "# HELP go_goroutines Number of goroutines currently existing.\n# TYPE go_goroutines gauge\ngo_goroutines %d\n", runtime.NumGoroutine())
+		fmt.Fprintf(b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", heapInuse)
+		fmt.Fprintf(b, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n# TYPE go_memstats_heap_inuse_bytes gauge\ngo_memstats_heap_inuse_bytes %d\n", heapInuse)
+		fmt.Fprintf(b, "# HELP go_memstats_heap_sys_bytes Number of heap bytes obtained from system.\n# TYPE go_memstats_heap_sys_bytes gauge\ngo_memstats_heap_sys_bytes %d\n", heapSys)
+		fmt.Fprintf(b, "# HELP go_memstats_sys_bytes Number of bytes obtained from system.\n# TYPE go_memstats_sys_bytes gauge\ngo_memstats_sys_bytes %d\n", val(3))
+		fmt.Fprintf(b, "# HELP go_gc_cycles_total Total number of completed GC cycles.\n# TYPE go_gc_cycles_total counter\ngo_gc_cycles_total %d\n", val(4))
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write(b.Bytes())

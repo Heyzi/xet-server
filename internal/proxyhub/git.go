@@ -287,7 +287,13 @@ func (c *actionCache) add(token string, a lfsAction, l lease) bool {
 	}
 	if len(c.queue) == maxActions {
 		delete(c.items, c.queue[0])
+		c.queue[0] = ""
 		c.queue = c.queue[1:]
+		if cap(c.queue) > maxActions*2 && len(c.queue) <= maxActions {
+			compact := make([]string, len(c.queue))
+			copy(compact, c.queue)
+			c.queue = compact
+		}
 	}
 	a.expires = time.Now().Add(15 * time.Minute)
 	c.items[token] = a
@@ -303,13 +309,18 @@ func (c *actionCache) cleanup() {
 	defer c.Unlock()
 	for len(c.queue) > 0 {
 		token := c.queue[0]
-		if left := time.Until(c.items[token].expires); left > 0 {
-			c.timer.Reset(left)
-			return
+		a, ok := c.items[token]
+		if ok {
+			if left := time.Until(a.expires); left > 0 {
+				c.timer.Reset(left)
+				return
+			}
+			delete(c.items, token)
 		}
-		delete(c.items, token)
+		c.queue[0] = ""
 		c.queue = c.queue[1:]
 	}
+	c.queue = nil
 	c.timer = nil
 }
 
@@ -323,11 +334,11 @@ func (c *actionCache) get(token string) (lfsAction, bool) {
 func (d *downloadCache) revokeLFS(path string) bool {
 	c := &d.actions
 	c.Lock()
-	defer c.Unlock()
 	for token, a := range c.items {
 		if a.path == path {
 			delete(c.items, token)
 		}
 	}
+	c.Unlock()
 	return d.invalidate(path)
 }

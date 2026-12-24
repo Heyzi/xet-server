@@ -19,7 +19,8 @@ import (
 // key their state by repoType - mixing types there would look up the
 // wrong revisionState.
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType, repoID, revision, filename string) {
-	key := cacheKey(repoType, repoID, revision, filename, credentialFingerprint(r))
+	credFP := credentialFingerprint(r)
+	key := cacheKey(repoType, repoID, revision, filename, credFP)
 	cred := auth.CredentialFromRequest(r)
 
 	if s.NoCache {
@@ -46,7 +47,7 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 	// spurious 404s. The tree key includes the caller credential, and the
 	// tree is scoped to the same repo/revision, so serving from it cannot
 	// cross principals or revisions.
-	treeKey := cacheKey(repoType, repoID, revision, credentialFingerprint(r))
+	treeKey := cacheKey(repoType, repoID, revision, credFP)
 	_, treeKnown, _ := s.treeFreshness.Get(treeKey, -1)
 	if s.Embedded.HasResolvableFile(repoType, repoID, revision, filename) &&
 		(s.resolveFreshness.Fresh(key, s.CacheTTL) || treeKnown) {

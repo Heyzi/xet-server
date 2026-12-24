@@ -67,6 +67,7 @@ func (m memoryLockStore) Create(repoID string, lock lfsLock) (*lfsLock, *lfsLock
 	}
 	l := lock
 	rs.locks[l.ID] = &l
+	m.s.markDirty()
 	return &l, nil, nil
 }
 
@@ -87,8 +88,13 @@ func (m memoryLockStore) Lookup(repoID, id string) (*lfsLock, error) {
 func (m memoryLockStore) Remove(repoID, id string) error {
 	rs := m.s.getOrCreateRepo("model", repoID)
 	rs.locksMu.Lock()
-	defer rs.locksMu.Unlock()
-	delete(rs.locks, id)
+	if _, ok := rs.locks[id]; ok {
+		delete(rs.locks, id)
+		rs.locksMu.Unlock()
+		m.s.markDirty()
+		return nil
+	}
+	rs.locksMu.Unlock()
 	return nil
 }
 
@@ -227,16 +233,24 @@ func (f *folderLockStore) List(repoID string) ([]*lfsLock, error) {
 }
 
 func (f *folderLockStore) Lookup(repoID, id string) (*lfsLock, error) {
-	claims, err := f.claims(repoID)
+	dir := f.repoDir(repoID)
+	if _, err := os.Stat(filepath.Join(dir, id+lockTombstoneSuffix)); err == nil {
+		return nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("hubserver: stat lock tombstone: %w", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, id+lockClaimSuffix))
 	if err != nil {
-		return nil, err
-	}
-	for _, c := range claims {
-		if c.ID == id {
-			return c, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
 		}
+		return nil, fmt.Errorf("hubserver: read lock claim: %w", err)
 	}
-	return nil, nil
+	var l lfsLock
+	if err := json.Unmarshal(data, &l); err != nil || l.ID != id {
+		return nil, nil
+	}
+	return &l, nil
 }
 
 func (f *folderLockStore) Remove(repoID, id string) error {

@@ -472,11 +472,10 @@ func resolveURLPrefix(repoType string) string {
 func (c *Client) doResolve(ctx context.Context, cred auth.CredentialHelper, method, url string) (*http.Response, error) {
 	httpClient := c.httpClient()
 	noCrossRedirect := defaultNoCrossRedirectClient
-	if httpClient.Transport != nil && httpClient.Transport != defaultHTTPClient.Transport {
-		noCrossRedirect = &http.Client{
-			Transport:     httpClient.Transport,
-			CheckRedirect: stopCrossOriginRedirect,
-		}
+	if httpClient.Transport != nil && httpClient.Transport != defaultHTTPClient.Transport || httpClient.Timeout != defaultHTTPClient.Timeout || httpClient.Jar != nil {
+		nc := *httpClient
+		nc.CheckRedirect = stopCrossOriginRedirect
+		noCrossRedirect = &nc
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {

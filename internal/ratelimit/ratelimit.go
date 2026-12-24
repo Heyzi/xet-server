@@ -13,7 +13,7 @@
 package ratelimit
 
 import (
-	"hash/fnv"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -25,7 +25,7 @@ const numShards = 32
 
 type shard struct {
 	mu      sync.Mutex
-	buckets map[string]*bucket
+	buckets map[string]bucket
 	sinceGC int
 }
 
@@ -35,7 +35,6 @@ type shard struct {
 // time rather than a background goroutine per bucket, so an idle bucket
 // costs nothing between requests.
 type bucket struct {
-	mu       sync.Mutex
 	tokens   float64
 	lastSeen time.Time
 }
@@ -63,64 +62,86 @@ func New(burst, refillPerSecond float64) *Limiter {
 		now:             time.Now,
 	}
 	for i := range l.shards {
-		l.shards[i].buckets = make(map[string]*bucket)
+		l.shards[i].buckets = make(map[string]bucket)
 	}
 	return l
 }
 
 func (l *Limiter) shardFor(key string) *shard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(key))
-	return &l.shards[h.Sum32()%numShards]
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return &l.shards[h%numShards]
 }
 
 // Allow reports whether a request from key (typically a source IP) may
 // proceed right now, consuming one token if so.
 func (l *Limiter) Allow(key string) bool {
+	allowed, _ := l.allowOrRetryAfter(key)
+	return allowed
+}
+
+func (l *Limiter) allowOrRetryAfter(key string) (bool, int) {
 	sh := l.shardFor(key)
+	now := l.now()
 	sh.mu.Lock()
+	defer sh.mu.Unlock()
+
 	b, ok := sh.buckets[key]
 	if !ok {
-		b = &bucket{tokens: l.Burst, lastSeen: l.now()}
-		sh.buckets[key] = b
+		b = bucket{tokens: l.Burst, lastSeen: now}
+	} else {
+		elapsed := now.Sub(b.lastSeen).Seconds()
+		b.lastSeen = now
+		b.tokens += elapsed * l.RefillPerSecond
+		if b.tokens > l.Burst {
+			b.tokens = l.Burst
+		}
 	}
+
+	allowed := b.tokens >= 1
+	if allowed {
+		b.tokens--
+	}
+	sh.buckets[key] = b
+
 	sh.sinceGC++
 	if sh.sinceGC >= pruneEvery {
 		sh.sinceGC = 0
-		l.pruneShard(sh)
+		l.pruneShard(sh, now)
 	}
-	sh.mu.Unlock()
 
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	now := l.now()
-	elapsed := now.Sub(b.lastSeen).Seconds()
-	b.lastSeen = now
-	b.tokens += elapsed * l.RefillPerSecond
-	if b.tokens > l.Burst {
-		b.tokens = l.Burst
+	if allowed {
+		return true, 0
 	}
-	if b.tokens < 1 {
-		return false
+	if l.RefillPerSecond <= 0 {
+		return false, 1
 	}
-	b.tokens--
-	return true
+	deficit := 1 - b.tokens
+	seconds := deficit / l.RefillPerSecond
+	if seconds < 1 {
+		return false, 1
+	}
+	return false, int(seconds) + 1
 }
 
 // pruneShard removes every bucket in sh that has been idle long enough to
 // have fully refilled. Caller must hold sh.mu.
-func (l *Limiter) pruneShard(sh *shard) {
+func (l *Limiter) pruneShard(sh *shard, now time.Time) {
 	if l.RefillPerSecond <= 0 {
 		return
 	}
-	fullRefill := time.Duration(l.Burst/l.RefillPerSecond*float64(time.Second)) + time.Second
-	cutoff := l.now().Add(-fullRefill)
+	maxSeconds := float64(math.MaxInt64/int64(time.Second)) - 1
+	refillSeconds := l.Burst / l.RefillPerSecond
+	if refillSeconds > maxSeconds || math.IsInf(refillSeconds, 1) || math.IsNaN(refillSeconds) {
+		return
+	}
+	fullRefill := time.Duration(refillSeconds*float64(time.Second)) + time.Second
+	cutoff := now.Add(-fullRefill)
 	for key, b := range sh.buckets {
-		b.mu.Lock()
-		stale := b.lastSeen.Before(cutoff)
-		b.mu.Unlock()
-		if stale {
+		if b.lastSeen.Before(cutoff) {
 			delete(sh.buckets, key)
 		}
 	}
@@ -136,8 +157,6 @@ func (l *Limiter) RetryAfterSeconds(key string) int {
 	if !ok || l.RefillPerSecond <= 0 {
 		return 1
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	deficit := 1 - b.tokens
 	if deficit <= 0 {
 		return 0
@@ -173,8 +192,9 @@ func (l *Limiter) RetryAfterSecondsForRequest(r *http.Request) int {
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := sourceIP(r)
-		if !l.Allow(ip) {
-			w.Header().Set("Retry-After", strconv.Itoa(l.RetryAfterSeconds(ip)))
+		allowed, retryAfter := l.allowOrRetryAfter(ip)
+		if !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}

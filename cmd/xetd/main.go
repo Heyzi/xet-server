@@ -132,6 +132,9 @@ func main() {
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if *maxStorageBytes > 0 {
 		evictionStore, ok := casXorbStore.(eviction.Store)
 		if !ok {
@@ -139,7 +142,7 @@ func main() {
 		}
 		sweeper := eviction.New(evictionStore, casSrv, *maxStorageBytes, *evictionInterval)
 		casSrv.SetEvictionStats(sweeper.Stats)
-		go sweeper.Run(context.Background())
+		go sweeper.Run(ctx)
 		slog.Info("eviction sweep enabled", "budgetBytes", *maxStorageBytes, "interval", *evictionInterval)
 	}
 
@@ -153,10 +156,15 @@ func main() {
 	// LRU eviction is the right tool) cannot get it. The Hub shim's
 	// registry (if enabled) is added to every keep set below.
 	gcConfig := casserver.GCHandlerConfig{DefaultGrace: *gcGrace}
+	var casSnapMu sync.Mutex
 	if *syncFolder {
 		gcConfig.Disabled = "this xetd serves a synced folder (-sync-folder), where other replicas may still reference what one replica deletes"
 	} else {
-		gcConfig.AfterCollect = func() error { return casSrv.Snapshot(casSnapshotPath) }
+		gcConfig.AfterCollect = func() error {
+			casSnapMu.Lock()
+			defer casSnapMu.Unlock()
+			return casSrv.Snapshot(casSnapshotPath)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -182,16 +190,9 @@ func main() {
 		routing.Mount("", "/", http.HandlerFunc(landingpage.CASHandler(*addr, *hubAddr))),
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// snapshotTargets accumulates every Snapshot-capable server this
-	// process started (CAS, and Hub if enabled), so the shutdown-time
-	// final snapshot (below) and the periodic snapshot loop cover
-	// whatever is actually running rather than hardcoding just one.
 	var snapshotTargets []snapshotTarget
 	if !*syncFolder {
-		snapshotTargets = append(snapshotTargets, snapshotTarget{"casserver", casSnapshotPath, casSrv})
+		snapshotTargets = append(snapshotTargets, snapshotTarget{name: "casserver", path: casSnapshotPath, snapshotter: casSrv, mu: &casSnapMu})
 	}
 
 	// servers accumulates every http.Server this process starts, so
@@ -228,7 +229,8 @@ func main() {
 			if err := hubSrv.LoadSnapshot(hubSnapshotPath); err != nil {
 				log.Fatalf("load Hub snapshot: %v", err)
 			}
-			snapshotTargets = append(snapshotTargets, snapshotTarget{"hubserver", hubSnapshotPath, hubSrv})
+			var hubSnapMu sync.Mutex
+			snapshotTargets = append(snapshotTargets, snapshotTarget{name: "hubserver", path: hubSnapshotPath, snapshotter: hubSrv, mu: &hubSnapMu})
 		}
 
 		// Serve the API docs on the Hub port as well as the CAS port. The
@@ -261,8 +263,13 @@ func main() {
 		}()
 	}
 
+	var snapDone chan struct{}
 	if *snapshotInterval > 0 && len(snapshotTargets) > 0 {
-		go runSnapshotLoop(ctx, *snapshotInterval, snapshotTargets)
+		snapDone = make(chan struct{})
+		go func() {
+			defer close(snapDone)
+			runSnapshotLoop(ctx, *snapshotInterval, snapshotTargets)
+		}()
 	}
 	if *syncFolder && *rescanInterval > 0 {
 		go casSrv.RunRescanLoop(ctx, *rescanInterval)
@@ -300,8 +307,11 @@ func main() {
 			slog.Warn("server did not shut down cleanly within the timeout", "addr", srv.Addr, "error", err)
 		}
 	}
+	if snapDone != nil {
+		<-snapDone
+	}
 	for _, target := range snapshotTargets {
-		if err := target.snapshotter.Snapshot(target.path); err != nil {
+		if err := target.save(); err != nil {
 			slog.Error("final snapshot failed", "server", target.name, "error", err)
 		}
 	}
@@ -362,7 +372,16 @@ type snapshotter interface {
 type snapshotTarget struct {
 	name string
 	path string
+	mu   *sync.Mutex
 	snapshotter
+}
+
+func (t snapshotTarget) save() error {
+	if t.mu != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+	}
+	return t.snapshotter.Snapshot(t.path)
 }
 
 // runSnapshotLoop periodically snapshots every target until ctx is
@@ -384,7 +403,7 @@ func runSnapshotLoop(ctx context.Context, interval time.Duration, targets []snap
 				wg.Add(1)
 				go func(target snapshotTarget) {
 					defer wg.Done()
-					if err := target.Snapshot(target.path); err != nil {
+					if err := target.save(); err != nil {
 						slog.Error("periodic snapshot failed", "server", target.name, "error", err)
 					}
 				}(target)

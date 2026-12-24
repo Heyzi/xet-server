@@ -76,12 +76,13 @@ type Store struct {
 }
 
 func New(endpoint, bucket, prefix, accessKey, secretKey, region string) *Store {
+	httpCopy := *defaultHTTPClient
 	return &Store{
 		Endpoint: strings.TrimSuffix(endpoint, "/"),
 		Bucket:   bucket,
 		Prefix:   prefix,
 		Signer:   sigv4.New(accessKey, secretKey, region, "s3"),
-		HTTP:     defaultHTTPClient,
+		HTTP:     &httpCopy,
 		Now:      time.Now,
 	}
 }
@@ -228,6 +229,9 @@ func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 }
 
 func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, storage.ErrSizeMismatch
+	}
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
@@ -248,7 +252,7 @@ func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) 
 		return nil, storage.ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		resp.Body.Close()
 		err := fmt.Errorf("s3store: GET %s (range): unexpected status %s: %s", key, resp.Status, body)
 		s.observe("get_range", start, err)
@@ -351,6 +355,9 @@ func (s *Store) TotalBytes(ctx context.Context) (int64, error) {
 		}
 		if !result.IsTruncated {
 			break
+		}
+		if result.NextContinuationToken == "" || result.NextContinuationToken == continuationToken {
+			return 0, fmt.Errorf("s3store: ListObjectsV2 %s: truncated response with invalid continuation token", s.Bucket)
 		}
 		continuationToken = result.NextContinuationToken
 	}

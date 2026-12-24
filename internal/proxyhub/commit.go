@@ -63,7 +63,7 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request, repoType, 
 		return
 	}
 	defer resp.Body.Close()
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		httpErrorJSON(w, "read upstream commit response: "+err.Error(), http.StatusBadGateway)
 		return

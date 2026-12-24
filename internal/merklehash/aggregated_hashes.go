@@ -1,6 +1,6 @@
 package merklehash
 
-import "fmt"
+import "strconv"
 
 // meanTreeBranchingFactor mirrors xet-core's
 // AGGREGATED_HASHES_MEAN_TREE_BRANCHING_FACTOR.
@@ -43,10 +43,14 @@ func nextMergeCut(hashes []hashSize) int {
 // internal Merkle node. The exact text format matters - it's part of what
 // makes this hash byte-compatible with xet-core.
 func mergedHashOfSequence(group []hashSize) hashSize {
-	var buf []byte
+	var stack [9 * 96]byte
+	buf := stack[:0]
 	var totalLen uint64
 	for _, hs := range group {
-		buf = append(buf, []byte(fmt.Sprintf("%s : %d\n", hs.Hash.Hex(), hs.Size))...)
+		buf = hs.Hash.AppendHex(buf)
+		buf = append(buf, ' ', ':', ' ')
+		buf = strconv.AppendUint(buf, hs.Size, 10)
+		buf = append(buf, '\n')
 		totalLen += hs.Size
 	}
 	return hashSize{Hash: ComputeInternalNodeHash(buf), Size: totalLen}
@@ -54,13 +58,11 @@ func mergedHashOfSequence(group []hashSize) hashSize {
 
 // aggregatedNodeHash mirrors aggregated_node_hash: iteratively collapse the
 // list of (hash, size) pairs using nextMergeCut until only one remains.
-func aggregatedNodeHash(chunks []hashSize) Hash {
-	if len(chunks) == 0 {
+// Mutates hv in place.
+func aggregatedNodeHash(hv []hashSize) Hash {
+	if len(hv) == 0 {
 		return Hash{}
 	}
-
-	hv := make([]hashSize, len(chunks))
-	copy(hv, chunks)
 
 	for len(hv) > 1 {
 		writeIdx := 0

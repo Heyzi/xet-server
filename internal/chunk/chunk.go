@@ -6,7 +6,6 @@
 package chunk
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -70,21 +69,26 @@ func buildGearTable() [256]uint64 {
 // Split streams r and invokes onChunk for each chunk found, in file order.
 // Memory use is bounded by Max, regardless of input size.
 func (c *Chunker) Split(r io.Reader, onChunk func(Chunk) error) error {
-	br := bufio.NewReaderSize(r, 1<<20)
+	var rbuf [64 * 1024]byte
 	buf := make([]byte, 0, c.Max)
 	var hash uint64
 	var offset int64
+	mask := c.mask
+	minSize := c.Min
+	maxSize := c.Max
 
 	flush := func() error {
 		if len(buf) == 0 {
 			return nil
 		}
 		sum := sha256.Sum256(buf)
+		data := make([]byte, len(buf))
+		copy(data, buf)
 		ch := Chunk{
 			Hash:   hex.EncodeToString(sum[:]),
 			Offset: offset,
 			Length: len(buf),
-			Data:   append([]byte(nil), buf...),
+			Data:   data,
 		}
 		offset += int64(len(buf))
 		buf = buf[:0]
@@ -93,27 +97,65 @@ func (c *Chunker) Split(r io.Reader, onChunk func(Chunk) error) error {
 	}
 
 	for {
-		b, err := br.ReadByte()
+		n, err := r.Read(rbuf[:])
+		if n > 0 {
+			data := rbuf[:n]
+			pos := 0
+			for pos < len(data) {
+				rem := data[pos:]
+				curLen := len(buf)
+				if curLen < minSize {
+					need := minSize - curLen
+					if need > len(rem) {
+						need = len(rem)
+					}
+					for i := 0; i < need; i++ {
+						hash = (hash << 1) + gearTable[rem[i]]
+					}
+					buf = append(buf, rem[:need]...)
+					pos += need
+					curLen += need
+					if curLen == minSize && hash&mask == 0 {
+						if ferr := flush(); ferr != nil {
+							return ferr
+						}
+					}
+					continue
+				}
+				limit := maxSize - curLen
+				if limit > len(rem) {
+					limit = len(rem)
+				}
+				cut := -1
+				for i := 0; i < limit; i++ {
+					hash = (hash << 1) + gearTable[rem[i]]
+					if hash&mask == 0 {
+						cut = i + 1
+						break
+					}
+				}
+				if cut >= 0 {
+					buf = append(buf, rem[:cut]...)
+					pos += cut
+					if ferr := flush(); ferr != nil {
+						return ferr
+					}
+					continue
+				}
+				buf = append(buf, rem[:limit]...)
+				pos += limit
+				if len(buf) >= maxSize {
+					if ferr := flush(); ferr != nil {
+						return ferr
+					}
+				}
+			}
+		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return err
-		}
-		buf = append(buf, b)
-		hash = (hash << 1) + gearTable[b]
-		size := len(buf)
-
-		if size >= c.Min && hash&c.mask == 0 {
-			if err := flush(); err != nil {
-				return err
-			}
-			continue
-		}
-		if size >= c.Max {
-			if err := flush(); err != nil {
-				return err
-			}
 		}
 	}
 	return flush()

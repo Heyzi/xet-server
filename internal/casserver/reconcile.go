@@ -30,7 +30,11 @@ import (
 // one via storage.Unwrapper) are left untouched.
 func (s *Server) ReconcileXorbLengths(ctx context.Context) {
 	store := s.xorbs
-	if u, ok := store.(storage.Unwrapper); ok {
+	for {
+		u, ok := store.(storage.Unwrapper)
+		if !ok {
+			break
+		}
 		store = u.Unwrap()
 	}
 	enum, ok := store.(storage.Enumerator)
@@ -87,6 +91,7 @@ func (s *Server) ReconcileXorbLengths(ctx context.Context) {
 	}
 
 	if corrected > 0 || missing > 0 {
+		s.markDirty()
 		slog.Warn("casserver: reconciled xorb metadata against storage",
 			"corrected_lengths", corrected, "missing_blobs", missing)
 	}

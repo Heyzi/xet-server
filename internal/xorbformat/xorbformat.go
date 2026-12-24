@@ -12,6 +12,7 @@
 package xorbformat
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -158,22 +159,18 @@ func ScanChunks(r io.ReadSeeker) ([]ChunkEntry, error) {
 	}
 
 	for {
-		var peek [len(xorbIdent)]byte
-		n, err := io.ReadFull(r, peek[:])
+		var hdr [ChunkHeaderSize]byte
+		n, err := io.ReadFull(r, hdr[:])
 		if err == io.EOF || (err == io.ErrUnexpectedEOF && n == 0) {
 			break
 		}
-		if err != nil && err != io.ErrUnexpectedEOF {
-			return nil, err
-		}
-		if peek == xorbIdent {
+		if n >= len(xorbIdent) && [len(xorbIdent)]byte(hdr[:len(xorbIdent)]) == xorbIdent {
 			break
 		}
-		// Not the footer ident: rewind to offset and read a full chunk header.
-		if _, err := r.Seek(offset, io.SeekStart); err != nil {
+		if err != nil {
 			return nil, err
 		}
-		header, err := ReadChunkHeader(r)
+		header, err := ReadChunkHeader(bytes.NewReader(hdr[:]))
 		if err != nil {
 			return nil, err
 		}
@@ -217,11 +214,17 @@ func DeriveFooter(r interface {
 		return FooterV1{}, merklehash.Hash{}, fmt.Errorf("no chunks found")
 	}
 
-	var chunkHashes []merklehash.Hash
-	var chunkEntries []merklehash.ChunkEntry
-	var boundaryOffsets, unpackedOffsets []uint32
+	chunkHashes := make([]merklehash.Hash, 0, len(entries))
+	chunkEntries := make([]merklehash.ChunkEntry, 0, len(entries))
+	boundaryOffsets := make([]uint32, 0, len(entries))
+	unpackedOffsets := make([]uint32, 0, len(entries))
+	var payloadBuf []byte
 	for i, e := range entries {
-		payload := make([]byte, e.Header.CompressedLength)
+		clen := int(e.Header.CompressedLength)
+		if cap(payloadBuf) < clen {
+			payloadBuf = make([]byte, clen)
+		}
+		payload := payloadBuf[:clen]
 		if _, err := r.ReadAt(payload, e.DataOffset); err != nil {
 			return FooterV1{}, merklehash.Hash{}, fmt.Errorf("chunk %d: read payload: %w", i, err)
 		}

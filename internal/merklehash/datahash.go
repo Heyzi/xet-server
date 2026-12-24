@@ -9,8 +9,20 @@ package merklehash
 import (
 	"encoding/hex"
 	"fmt"
+	"sync"
 
 	"github.com/zeebo/blake3"
+)
+
+const hexDigits = "0123456789abcdef"
+
+var (
+	dataHasherPool = sync.Pool{
+		New: func() any { return newKeyedHasher(dataKey) },
+	}
+	internalNodeHasherPool = sync.Pool{
+		New: func() any { return newKeyedHasher(internalNodeKey) },
+	}
 )
 
 // Hash is xet-core's DataHash: a 256-bit value stored as 4 little-endian
@@ -35,20 +47,24 @@ var internalNodeKey = [32]byte{
 // ComputeDataHash hashes slice as a Merkle leaf (a chunk's content), using
 // the same keyed BLAKE3 hash as xet-core's compute_data_hash.
 func ComputeDataHash(slice []byte) Hash {
-	sum := newKeyedHasher(dataKey)
+	sum := dataHasherPool.Get().(*blake3.Hasher)
+	sum.Reset()
 	sum.Write(slice)
 	var h Hash
-	copy(h[:], sum.Sum(nil))
+	sum.Sum(h[:0])
+	dataHasherPool.Put(sum)
 	return h
 }
 
 // ComputeInternalNodeHash hashes slice as a Merkle interior node, using the
 // same keyed BLAKE3 hash as xet-core's compute_internal_node_hash.
 func ComputeInternalNodeHash(slice []byte) Hash {
-	sum := newKeyedHasher(internalNodeKey)
+	sum := internalNodeHasherPool.Get().(*blake3.Hasher)
+	sum.Reset()
 	sum.Write(slice)
 	var h Hash
-	copy(h[:], sum.Sum(nil))
+	sum.Sum(h[:0])
+	internalNodeHasherPool.Put(sum)
 	return h
 }
 
@@ -58,7 +74,7 @@ func (h Hash) HMAC(key Hash) Hash {
 	sum := newKeyedHasher([32]byte(key))
 	sum.Write(h[:])
 	var out Hash
-	copy(out[:], sum.Sum(nil))
+	sum.Sum(out[:0])
 	return out
 }
 
@@ -110,9 +126,32 @@ func fromWords(w [4]uint64) Hash {
 // memory, this means each 8-byte group's byte order is reversed relative to
 // a naive hex-encode of the raw bytes - verified against xet-core's own
 // test vector in the package tests.
+func (h Hash) AppendHex(dst []byte) []byte {
+	var buf [64]byte
+	for i := 0; i < 4; i++ {
+		base := 8 * i
+		out := 16 * i
+		for j := 0; j < 8; j++ {
+			b := h[base+7-j]
+			buf[out+2*j] = hexDigits[b>>4]
+			buf[out+2*j+1] = hexDigits[b&0x0F]
+		}
+	}
+	return append(dst, buf[:]...)
+}
+
 func (h Hash) Hex() string {
-	w := h.asWords()
-	return fmt.Sprintf("%016x%016x%016x%016x", w[0], w[1], w[2], w[3])
+	var buf [64]byte
+	for i := 0; i < 4; i++ {
+		base := 8 * i
+		out := 16 * i
+		for j := 0; j < 8; j++ {
+			b := h[base+7-j]
+			buf[out+2*j] = hexDigits[b>>4]
+			buf[out+2*j+1] = hexDigits[b&0x0F]
+		}
+	}
+	return string(buf[:])
 }
 
 func (h Hash) String() string { return h.Hex() }

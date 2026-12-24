@@ -2,6 +2,7 @@ package casserver
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -85,7 +86,8 @@ func (s *Server) IngestShard(body []byte) error {
 	// written; then persist before indexing, so a crash between the two
 	// leaves a file the next startup's ScanShards re-indexes rather
 	// than an index entry with no file behind it.
-	if _, err := shardformat.ReadShard(bytes.NewReader(body)); err != nil {
+	shard, err := shardformat.ReadShard(bytes.NewReader(body))
+	if err != nil {
 		return err
 	}
 	s.gcMu.RLock()
@@ -94,7 +96,7 @@ func (s *Server) IngestShard(body []byte) error {
 	if err := s.persistShard(shardHash, body); err != nil {
 		return fmt.Errorf("persist shard: %w", err)
 	}
-	return s.indexShard(body, shardHash)
+	return s.indexParsedShard(shard, body, shardHash)
 }
 
 // indexShard merges an already-validated shard body (content hash
@@ -106,13 +108,22 @@ func (s *Server) indexShard(body []byte, shardHash merklehash.Hash) error {
 	if err != nil {
 		return err
 	}
+	return s.indexParsedShard(shard, body, shardHash)
+}
 
+func (s *Server) indexParsedShard(shard *shardformat.Shard, body []byte, shardHash merklehash.Hash) error {
+	debugEnabled := slog.Default().Enabled(context.Background(), slog.LevelDebug)
+	type shaUpdate struct {
+		hex  string
+		hash merklehash.Hash
+	}
+	var shaUpdates []shaUpdate
 	s.fileReconMu.Lock()
 	for _, f := range shard.Files {
 		s.fileRecon[f.Header.FileHash] = f.Entries
 		hasExt := f.MetadataExt != nil
 		var sha256Hex string
-		if f.MetadataExt != nil {
+		if hasExt {
 			// FileMetadataExt.SHA256 reuses the 32-byte merklehash.Hash type
 			// for storage, but real hf_xet clients write it through the same
 			// byte-order transform as a genuine Merkle hash's Hex() (word
@@ -124,13 +135,31 @@ func (s *Server) indexShard(body []byte, shardHash merklehash.Hash) error {
 			// produces a different string that never matches oid, so the
 			// resolve/download path's sha256->Xet-hash lookup always missed.
 			sha256Hex = f.MetadataExt.SHA256.Hex()
-			s.sha256Mu.Lock()
-			s.sha256ToXet[sha256Hex] = f.Header.FileHash
-			s.sha256Mu.Unlock()
+			shaUpdates = append(shaUpdates, shaUpdate{hex: sha256Hex, hash: f.Header.FileHash})
 		}
-		slog.Debug("shard file indexed", "fileHash", f.Header.FileHash.Hex(), "hasMetadataExt", hasExt, "sha256Hex", sha256Hex)
+		if debugEnabled {
+			slog.Debug("shard file indexed", "fileHash", f.Header.FileHash.Hex(), "hasMetadataExt", hasExt, "sha256Hex", sha256Hex)
+		}
 	}
 	s.fileReconMu.Unlock()
+	if len(shaUpdates) > 0 {
+		s.sha256Mu.Lock()
+		for _, u := range shaUpdates {
+			s.sha256ToXet[u.hex] = u.hash
+		}
+		s.sha256Mu.Unlock()
+	}
+
+	now := time.Now()
+	if len(shard.Files) > 0 {
+		s.xorbMu.Lock()
+		for _, f := range shard.Files {
+			for _, e := range f.Entries {
+				s.xorbLastAccess[e.XorbHash] = now
+			}
+		}
+		s.xorbMu.Unlock()
+	}
 
 	// Every chunk in this shard maps to THIS shard's own content-address
 	// hash, and the raw uploaded shard body is stored once under that

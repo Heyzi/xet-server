@@ -6,6 +6,7 @@ package storage
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 )
 
@@ -108,6 +109,9 @@ func (v *VerifyingStore) Put(ctx context.Context, key string, r io.Reader, size 
 	}
 
 	existing, err := v.Inner.Get(ctx, key)
+	if errors.Is(err, ErrNotFound) {
+		return v.Inner.Put(ctx, key, r, size)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -135,13 +139,38 @@ func (v *VerifyingStore) Put(ctx context.Context, key string, r io.Reader, size 
 // claim (match or mismatch) can be made either way, distinct from either
 // verified outcome.
 func compareStreams(ctx context.Context, existing io.Reader, incoming io.Reader, n int64) error {
+	if n <= 0 {
+		return nil
+	}
 	type readResult struct {
-		buf []byte
+		n   int
 		err error
 	}
 
+	reqExisting := make(chan int)
+	reqIncoming := make(chan int)
 	existingCh := make(chan readResult, 1)
 	incomingCh := make(chan readResult, 1)
+
+	bufSize := verifyChunkSize
+	if int64(bufSize) > n {
+		bufSize = int(n)
+	}
+	existingBuf := make([]byte, bufSize)
+	incomingBuf := make([]byte, bufSize)
+
+	readLoop := func(r io.Reader, buf []byte, req <-chan int, out chan<- readResult) {
+		for want := range req {
+			nRead, err := io.ReadFull(r, buf[:want])
+			out <- readResult{n: nRead, err: err}
+		}
+	}
+	go readLoop(existing, existingBuf, reqExisting, existingCh)
+	go readLoop(incoming, incomingBuf, reqIncoming, incomingCh)
+	defer func() {
+		close(reqExisting)
+		close(reqIncoming)
+	}()
 
 	remaining := n
 	for remaining > 0 {
@@ -150,16 +179,8 @@ func compareStreams(ctx context.Context, existing io.Reader, incoming io.Reader,
 			want = int(remaining)
 		}
 
-		go func() {
-			buf := make([]byte, want)
-			nRead, err := io.ReadFull(existing, buf)
-			existingCh <- readResult{buf: buf[:nRead], err: err}
-		}()
-		go func() {
-			buf := make([]byte, want)
-			nRead, err := io.ReadFull(incoming, buf)
-			incomingCh <- readResult{buf: buf[:nRead], err: err}
-		}()
+		reqExisting <- want
+		reqIncoming <- want
 
 		existingRes := <-existingCh
 		incomingRes := <-incomingCh
@@ -176,7 +197,7 @@ func compareStreams(ctx context.Context, existing io.Reader, incoming io.Reader,
 			// ErrUnexpectedEOF as if comparison itself had failed.
 			return errContentMismatchAt(n - remaining)
 		}
-		if !bytes.Equal(existingRes.buf, incomingRes.buf) {
+		if !bytes.Equal(existingBuf[:existingRes.n], incomingBuf[:incomingRes.n]) {
 			return errContentMismatchAt(n - remaining)
 		}
 

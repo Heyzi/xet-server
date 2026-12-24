@@ -260,6 +260,10 @@ func (s *Store) multipart(ctx context.Context, method, key string, q url.Values,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		if len(msg) > 0 {
+			return "", fmt.Errorf("multipart %s: %s: %s", method, resp.Status, msg)
+		}
 		return "", fmt.Errorf("multipart %s: %s", method, resp.Status)
 	}
 	if out != nil {

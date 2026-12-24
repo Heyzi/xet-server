@@ -11,6 +11,7 @@
 package hubserver
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -132,18 +133,19 @@ func (s *Server) Snapshot(path string) error {
 		}
 		return a.RepoID < b.RepoID
 	})
-	data, err := json.Marshal(snap)
-	if err != nil {
-		return fmt.Errorf("hubserver: marshal snapshot: %w", err)
-	}
-
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("hubserver: create snapshot temp file: %w", err)
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
+	bw := bufio.NewWriterSize(tmp, 256*1024)
+	if err := json.NewEncoder(bw).Encode(snap); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("hubserver: marshal snapshot: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return fmt.Errorf("hubserver: write snapshot temp file: %w", err)
