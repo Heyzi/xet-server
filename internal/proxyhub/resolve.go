@@ -12,6 +12,7 @@ package proxyhub
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
@@ -56,17 +57,28 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 	_, treeKnown, _ := s.treeFreshness.Get(treeKey, -1)
 	if s.Embedded.HasResolvableFile(repoType, repoID, revision, filename) &&
 		(s.resolveFreshness.Fresh(key, s.CacheTTL) || treeKnown) {
+		s.cacheHits.Add(1)
 		s.Embedded.ServeHTTP(w, r)
 		return
 	}
+	s.cacheMisses.Add(1)
 
-	callCtx, cancel := s.callContext(r)
-	info, err := s.Hub.Resolve(callCtx, cred, repoType, repoID, revision, filename)
-	cancel()
+	info, err, shared := s.resolveFlight.Do(key, func() (*hfclient.ResolveInfo, error) {
+		callCtx, cancel := s.callContext(r)
+		defer cancel()
+		start := time.Now()
+		res, err := s.Hub.Resolve(callCtx, cred, repoType, repoID, revision, filename)
+		s.observeUpstream("hub_resolve", start, err)
+		return res, err
+	})
+	if shared {
+		s.singleflightShared.Add(1)
+	}
 	if err != nil {
 		// Only this credential's own prior successful fetch may back a
 		// stale serve - see handleRepoInfo's identical note.
 		if !isAuthFailure(err) && s.Embedded.HasFile(repoType, repoID, revision, filename) {
+			s.staleFallbacks.Add(1)
 			s.Embedded.ServeHTTP(w, r)
 			return
 		}

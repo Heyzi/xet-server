@@ -37,20 +37,32 @@ var (
 // (10s each) without a blanket request Timeout - a large xorb GET/PUT
 // can legitimately take longer than any single one of these phases
 // without being unhealthy. Mirrors internal/hfclient's own
-// defaultHTTPClient (see its doc comment for the full rationale): a
-// hung or unreachable S3/MinIO endpoint (a misconfigured -s3-endpoint,
-// a backend outage) should fail a request fast rather than hold a
-// casserver request handler's goroutine open indefinitely.
+// defaultHTTPClient, with a sized idle connection pool so concurrent
+// GET/PUT/HEAD calls reuse TCP+TLS connections instead of hitting Go's
+// default MaxIdleConnsPerHost of 2.
 var defaultHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout: 10 * time.Second,
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   128,
+		MaxConnsPerHost:       128,
+		IdleConnTimeout:       90 * time.Second,
+		ReadBufferSize:        128 * 1024,
+		WriteBufferSize:       128 * 1024,
 	},
 }
+
+// OpObserver, if set on Store, is called after each S3 HTTP operation
+// completes with the operation name ("head", "get", "get_range", "put",
+// "delete", "list"), its duration, and any error.
+type OpObserver func(op string, dur time.Duration, err error)
 
 type Store struct {
 	Endpoint    string // e.g. "http://localhost:9000", no trailing slash
@@ -60,6 +72,7 @@ type Store struct {
 	HTTP        *http.Client
 	Now         func() time.Time // overridable for tests; defaults to time.Now
 	VirtualHost bool             // use bucket.endpoint/key addressing (required by Cloud.ru OBS)
+	Observe     OpObserver       // optional metrics hook
 }
 
 func New(endpoint, bucket, prefix, accessKey, secretKey, region string) *Store {
@@ -92,22 +105,35 @@ func (s *Store) do(req *http.Request, payloadHash string) (*http.Response, error
 	return s.HTTP.Do(req)
 }
 
+func (s *Store) observe(op string, start time.Time, err error) {
+	if s.Observe != nil {
+		s.Observe(op, time.Since(start), err)
+	}
+}
+
 func (s *Store) Has(ctx context.Context, key string) (bool, error) {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, s.objectURL(key), nil)
 	if err != nil {
+		s.observe("head", start, err)
 		return false, err
 	}
 	resp, err := s.do(req, sigv4.UnsignedPayload)
 	if err != nil {
+		s.observe("head", start, err)
 		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
+		s.observe("head", start, nil)
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("s3store: HEAD %s: unexpected status %s", key, resp.Status)
+		err := fmt.Errorf("s3store: HEAD %s: unexpected status %s", key, resp.Status)
+		s.observe("head", start, err)
+		return false, err
 	}
+	s.observe("head", start, nil)
 	return true, nil
 }
 
@@ -140,8 +166,18 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64) (w
 		return false, nil
 	}
 
+	return s.PutUnchecked(ctx, key, r, size)
+}
+
+// PutUnchecked uploads size bytes from r under key without issuing a
+// preceding HEAD check. Safe for content-addressed immutable blobs when
+// the caller already checked its local index or wants to eliminate the
+// extra round trip.
+func (s *Store) PutUnchecked(ctx context.Context, key string, r io.Reader, size int64) (written bool, err error) {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, s.objectURL(key), io.NopCloser(io.LimitReader(r, size)))
 	if err != nil {
+		s.observe("put", start, err)
 		return false, err
 	}
 	req.ContentLength = size
@@ -149,40 +185,53 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64) (w
 
 	resp, err := s.do(req, sigv4.UnsignedPayload)
 	if err != nil {
+		s.observe("put", start, err)
 		return false, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
 		body, _ := io.ReadAll(resp.Body)
-		return false, fmt.Errorf("s3store: PUT %s: unexpected status %s: %s", key, resp.Status, body)
+		err := fmt.Errorf("s3store: PUT %s: unexpected status %s: %s", key, resp.Status, body)
+		s.observe("put", start, err)
+		return false, err
 	}
+	s.observe("put", start, nil)
 	return true, nil
 }
 
 func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
+		s.observe("get", start, err)
 		return nil, err
 	}
 	resp, err := s.do(req, sigv4.UnsignedPayload)
 	if err != nil {
+		s.observe("get", start, err)
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
+		s.observe("get", start, storage.ErrNotFound)
 		return nil, storage.ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("s3store: GET %s: unexpected status %s: %s", key, resp.Status, body)
+		err := fmt.Errorf("s3store: GET %s: unexpected status %s: %s", key, resp.Status, body)
+		s.observe("get", start, err)
+		return nil, err
 	}
+	s.observe("get", start, nil)
 	return resp.Body, nil
 }
 
 func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.objectURL(key), nil)
 	if err != nil {
+		s.observe("get_range", start, err)
 		return nil, err
 	}
 	// HTTP Range end is inclusive.
@@ -190,17 +239,22 @@ func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) 
 
 	resp, err := s.do(req, sigv4.UnsignedPayload)
 	if err != nil {
+		s.observe("get_range", start, err)
 		return nil, err
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
+		s.observe("get_range", start, storage.ErrNotFound)
 		return nil, storage.ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("s3store: GET %s (range): unexpected status %s: %s", key, resp.Status, body)
+		err := fmt.Errorf("s3store: GET %s (range): unexpected status %s: %s", key, resp.Status, body)
+		s.observe("get_range", start, err)
+		return nil, err
 	}
+	s.observe("get_range", start, nil)
 	return resp.Body, nil
 }
 

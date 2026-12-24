@@ -10,7 +10,6 @@ package proxyhub
 
 import (
 	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"strings"
 	"sync"
@@ -25,13 +24,18 @@ func cacheKey(parts ...string) string {
 }
 
 // credentialFingerprint identifies the caller's credential without storing
-// it: a SHA-256 of the exact Authorization header the request carried. The
-// empty header (anonymous) gets its own stable value. Cache entries whose
-// value depends on authorization include this in their key, so one caller's
-// upstream token or private-repo metadata can never be served to another.
+// it: empty Authorization takes a zero-allocation fast path, and non-empty
+// headers are hashed with SHA-256 directly as raw bytes (avoiding a hex
+// encoding allocation on every request). Cache entries whose value depends
+// on authorization include this in their key, so one caller's upstream
+// token or private-repo metadata can never be served to another.
 func credentialFingerprint(r *http.Request) string {
-	sum := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-	return hex.EncodeToString(sum[:])
+	authHeader := r.Header.Get("Authorization")
+	if authHeader == "" {
+		return "anon"
+	}
+	sum := sha256.Sum256([]byte(authHeader))
+	return string(sum[:])
 }
 
 // ttlCache[V] is reused for two different purposes in this package:

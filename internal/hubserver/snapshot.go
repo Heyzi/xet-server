@@ -66,6 +66,7 @@ const snapshotVersion = 1
 // a snapshot is not a stronger consistency boundary than any other
 // multi-repo read already provides.
 func (s *Server) Snapshot(path string) error {
+	gen := s.dirty.Load()
 	s.mu.RLock()
 	repoKeys := make([]repoKey, 0, len(s.repos))
 	repoStates := make([]*repoState, 0, len(s.repos))
@@ -155,6 +156,7 @@ func (s *Server) Snapshot(path string) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("hubserver: rename snapshot into place: %w", err)
 	}
+	s.savedGen.Store(gen)
 	return nil
 }
 

@@ -69,6 +69,7 @@ func (s *Server) IngestFileRecon(fileID merklehash.Hash, entries []shardformat.F
 	s.fileReconMu.Lock()
 	s.fileRecon[fileID] = entries
 	s.fileReconMu.Unlock()
+	s.markDirty()
 }
 
 // HasFileRecon reports whether this server already has a complete

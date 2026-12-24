@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
+	"github.com/guilt/xet-server/internal/hfclient"
 	"github.com/guilt/xet-server/internal/merklehash"
 )
 
@@ -90,13 +92,23 @@ func (s *Server) handleRepoInfo(w http.ResponseWriter, r *http.Request, repoType
 	}
 
 	if s.repoInfoFreshness.Fresh(key, s.CacheTTL) && s.Embedded.HasRevision(repoType, repoID, revision) {
+		s.cacheHits.Add(1)
 		s.Embedded.ServeHTTP(w, r)
 		return
 	}
+	s.cacheMisses.Add(1)
 
-	callCtx, cancel := s.callContext(r)
-	info, err := s.Hub.RepoInfo(callCtx, auth.CredentialFromRequest(r), repoType, repoID, revision)
-	cancel()
+	info, err, shared := s.repoInfoFlight.Do(key, func() (*hfclient.RepoInfo, error) {
+		callCtx, cancel := s.callContext(r)
+		defer cancel()
+		start := time.Now()
+		res, err := s.Hub.RepoInfo(callCtx, auth.CredentialFromRequest(r), repoType, repoID, revision)
+		s.observeUpstream("hub_repo_info", start, err)
+		return res, err
+	})
+	if shared {
+		s.singleflightShared.Add(1)
+	}
 	if err != nil {
 		// Stale-fallback only for a credential that has itself fetched this
 		// revision before. Embedded's data is global, but authorization is
@@ -106,6 +118,7 @@ func (s *Server) handleRepoInfo(w http.ResponseWriter, r *http.Request, repoType
 		// credentialFingerprint, so "present" here means THIS credential
 		// previously succeeded.
 		if !isAuthFailure(err) && s.Embedded.HasRevision(repoType, repoID, revision) {
+			s.staleFallbacks.Add(1)
 			s.Embedded.ServeHTTP(w, r)
 			return
 		}

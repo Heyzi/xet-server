@@ -13,12 +13,21 @@
 package ratelimit
 
 import (
+	"hash/fnv"
 	"net"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
 )
+
+const numShards = 32
+
+type shard struct {
+	mu      sync.Mutex
+	buckets map[string]*bucket
+	sinceGC int
+}
 
 // bucket is one source IP's token bucket: it holds up to Limiter.Burst
 // tokens, refilling at Limiter.RefillPerSecond tokens/second, capped at
@@ -37,45 +46,50 @@ type Limiter struct {
 	Burst           float64
 	RefillPerSecond float64
 
-	mu      sync.Mutex
-	buckets map[string]*bucket
-	now     func() time.Time // overridable for tests; defaults to time.Now
-	sinceGC int              // Allow calls since the last pruneStale sweep
+	shards [numShards]shard
+	now    func() time.Time // overridable for tests; defaults to time.Now
 }
 
-// pruneEvery bounds how often Allow triggers a pruneStale sweep - a
-// fixed call count rather than a background goroutine/ticker, so an
-// idle Limiter (no calls at all) costs nothing, matching bucket's own
-// lazy-refill design.
+// pruneEvery bounds how often Allow triggers a pruneStale sweep per shard.
 const pruneEvery = 1024
 
 // New creates a Limiter allowing burst requests immediately per source
 // IP, refilling at refillPerSecond tokens/second thereafter (fractional
 // rates are fine, e.g. 0.5 for one request every two seconds).
 func New(burst, refillPerSecond float64) *Limiter {
-	return &Limiter{
+	l := &Limiter{
 		Burst:           burst,
 		RefillPerSecond: refillPerSecond,
-		buckets:         make(map[string]*bucket),
 		now:             time.Now,
 	}
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]*bucket)
+	}
+	return l
+}
+
+func (l *Limiter) shardFor(key string) *shard {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &l.shards[h.Sum32()%numShards]
 }
 
 // Allow reports whether a request from key (typically a source IP) may
 // proceed right now, consuming one token if so.
 func (l *Limiter) Allow(key string) bool {
-	l.mu.Lock()
-	b, ok := l.buckets[key]
+	sh := l.shardFor(key)
+	sh.mu.Lock()
+	b, ok := sh.buckets[key]
 	if !ok {
 		b = &bucket{tokens: l.Burst, lastSeen: l.now()}
-		l.buckets[key] = b
+		sh.buckets[key] = b
 	}
-	l.sinceGC++
-	if l.sinceGC >= pruneEvery {
-		l.sinceGC = 0
-		l.pruneStale()
+	sh.sinceGC++
+	if sh.sinceGC >= pruneEvery {
+		sh.sinceGC = 0
+		l.pruneShard(sh)
 	}
-	l.mu.Unlock()
+	sh.mu.Unlock()
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -94,40 +108,31 @@ func (l *Limiter) Allow(key string) bool {
 	return true
 }
 
-// pruneStale removes every bucket that's been idle long enough to have
-// fully refilled (i.e. dropping it is behaviorally identical to keeping
-// it: the next Allow for that key just recreates it at full burst,
-// exactly what a fully-refilled bucket already holds) - without this, a
-// long-running process fielding traffic from many distinct source IPs
-// (e.g. cmd/xet-proxyd, an internet-facing proxy) would retain a bucket
-// per IP ever seen for its entire lifetime, an unbounded memory
-// footprint under exactly the kind of traffic this limiter exists to
-// blunt. Caller must hold l.mu.
-func (l *Limiter) pruneStale() {
+// pruneShard removes every bucket in sh that has been idle long enough to
+// have fully refilled. Caller must hold sh.mu.
+func (l *Limiter) pruneShard(sh *shard) {
 	if l.RefillPerSecond <= 0 {
 		return
 	}
 	fullRefill := time.Duration(l.Burst/l.RefillPerSecond*float64(time.Second)) + time.Second
 	cutoff := l.now().Add(-fullRefill)
-	for key, b := range l.buckets {
+	for key, b := range sh.buckets {
 		b.mu.Lock()
 		stale := b.lastSeen.Before(cutoff)
 		b.mu.Unlock()
 		if stale {
-			delete(l.buckets, key)
+			delete(sh.buckets, key)
 		}
 	}
 }
 
 // RetryAfterSeconds estimates how many seconds until key's bucket has at
-// least one token again, for a 429 response's Retry-After header. Not
-// exact under concurrent access (another request could consume the next
-// token first), but close enough to give a well-behaved client a
-// reasonable backoff hint.
+// least one token again, for a 429 response's Retry-After header.
 func (l *Limiter) RetryAfterSeconds(key string) int {
-	l.mu.Lock()
-	b, ok := l.buckets[key]
-	l.mu.Unlock()
+	sh := l.shardFor(key)
+	sh.mu.Lock()
+	b, ok := sh.buckets[key]
+	sh.mu.Unlock()
 	if !ok || l.RefillPerSecond <= 0 {
 		return 1
 	}
@@ -167,8 +172,9 @@ func (l *Limiter) RetryAfterSecondsForRequest(r *http.Request) int {
 // convention used elsewhere in this codebase for client-caused responses).
 func (l *Limiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !l.AllowRequest(r) {
-			w.Header().Set("Retry-After", strconv.Itoa(l.RetryAfterSecondsForRequest(r)))
+		ip := sourceIP(r)
+		if !l.Allow(ip) {
+			w.Header().Set("Retry-After", strconv.Itoa(l.RetryAfterSeconds(ip)))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}

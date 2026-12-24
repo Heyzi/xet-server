@@ -21,9 +21,18 @@ import "github.com/guilt/xet-server/internal/merklehash"
 // caller that only learned "this repo/revision exists" from an upstream
 // repo-info response - with no actual file contents yet - uses this
 // alone; IngestFile (below) is for when file contents are also known.
+func (s *Server) markDirty() { s.dirty.Add(1) }
+
+// IsDirty reports whether any repo/revision/file changed since the last Snapshot.
+func (s *Server) IsDirty() bool { return s.dirty.Load() != s.savedGen.Load() }
+
+// Generation returns the current mutation generation counter.
+func (s *Server) Generation() uint64 { return s.dirty.Load() }
+
 func (s *Server) IngestRepoInfo(repoType, repoID, revision string) {
 	rs := s.getOrCreateRepo(repoType, repoID)
 	rs.getOrCreateRevision(revision)
+	s.markDirty()
 }
 
 // IngestFile records path's existence and metadata within
@@ -59,6 +68,7 @@ func (s *Server) IngestFile(repoType, repoID, revision, path, sha256Hex string, 
 	}
 	vs.files[path] = &fileRef{Path: path, SHA256Hex: sha256Hex, Size: size, XetHash: xetHash}
 	vs.mu.Unlock()
+	s.markDirty()
 }
 
 // HasResolvableFile reports whether path has a non-zero Xet hash in the
@@ -139,6 +149,7 @@ func (s *Server) IngestCommit(repoType, repoID, revision, commitOID string) {
 	vs.commitOID = commitOID
 	vs.commitSeen = true
 	vs.mu.Unlock()
+	s.markDirty()
 }
 
 // HasRepo reports whether repoType/repoID has been touched locally

@@ -34,10 +34,12 @@ import (
 	"log"
 	"log/slog"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -71,6 +73,8 @@ func main() {
 	authToken := flag.String("auth-token", "None", "local bearer token (None disables auth). Prefer $XET_PROXYD_AUTH_TOKEN to keep secrets out of process listings")
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "requests per second per source IP on both ports (0 disables rate limiting)")
 	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst size per source IP for -rate-limit-rps")
+	verifyXorbOnHit := flag.Bool("verify-xorb-bytes-on-hit", false, "issue a storage.Has check on every xorb cache hit (adds a HEAD round trip on S3)")
+	pprofAddr := flag.String("pprof-addr", "", "optional listen address for net/http/pprof (e.g. 127.0.0.1:6060; empty = disabled)")
 	flag.Parse()
 
 	if os.Getenv("DEBUG") != "" {
@@ -98,6 +102,9 @@ func main() {
 	casSrv := proxycas.New(xorbStore)
 	casSrv.SetAuthenticator(authenticator)
 	casSrv.NoCache = *noCache
+	casSrv.VerifyXorbBytesOnHit = *verifyXorbOnHit
+	casSrv.UpstreamObserver = proxyMetrics.recordUpstream
+	proxyMetrics.casStats = casSrv.Stats
 
 	// Snapshot filenames deliberately match cmd/xetd's own
 	// ("casserver-snapshot.json"/"hubserver-snapshot.json", not
@@ -139,6 +146,8 @@ func main() {
 	hubSrv.NoCache = *noCache
 	hubSrv.CacheTTL = *cacheTTL
 	hubSrv.MetadataCallTimeout = *metadataCallTimeout
+	hubSrv.UpstreamObserver = proxyMetrics.recordUpstream
+	proxyMetrics.hubStats = hubSrv.Stats
 
 	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
 		log.Fatalf("load Hub snapshot: %v", err)
@@ -208,7 +217,22 @@ func main() {
 
 	targets := []snapshotTarget{{"proxycas", casSnapshotPath, casSrv.Embedded}, {"proxyhub", hubSnapshotPath, hubSrv.Embedded}}
 	loop := startSnapshotLoop(ctx, *snapshotInterval, snapshotStore, targets)
-	startBucketMetricsLoop(ctx, xorbStore, snapshotStore)
+
+	if *pprofAddr != "" {
+		pprofSrv := &http.Server{
+			Addr:              *pprofAddr,
+			Handler:           http.DefaultServeMux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		servers = append(servers, pprofSrv)
+		go func() {
+			slog.Info("xet-proxyd pprof listening", "addr", *pprofAddr)
+			if err := pprofSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				slog.Warn("pprof server failed", "addr", *pprofAddr, "error", err)
+			}
+		}()
+	}
 
 	slog.Info("xet-proxyd CAS-facing proxy listening", "addr", *addr, "dataDir", *dataDir, "noCache", *noCache)
 	casMux := http.NewServeMux()
@@ -283,13 +307,19 @@ func withLandingPage(next http.Handler, landing http.HandlerFunc) http.Handler {
 // passed through with no CAS client at all, since proxycas.Server has no
 // way to fetch anything from upstream without one.
 func withUpstreamCASClient(hub *proxyhub.Server, next http.Handler) http.Handler {
+	var cached atomic.Pointer[hfclient.CASClient]
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		casURL, ok := hub.UpstreamCASBaseURL()
 		if !ok {
 			http.Error(w, "upstream CAS URL not yet known: no xet-token request has been relayed through the Hub-facing proxy yet", http.StatusServiceUnavailable)
 			return
 		}
-		ctx := proxycas.WithCASClient(r.Context(), hfclient.NewCASClient(casURL))
+		client := cached.Load()
+		if client == nil || client.BaseURL != casURL {
+			client = hfclient.NewCASClient(casURL)
+			cached.Store(client)
+		}
+		ctx := proxycas.WithCASClient(r.Context(), client)
 		// Also wire in the Hub-facing proxy as a token refresher, so the
 		// CAS-facing proxy can transparently heal a 401 the real CAS
 		// returns for a client's expired xet access token by minting a

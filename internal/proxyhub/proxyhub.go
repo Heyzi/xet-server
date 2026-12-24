@@ -55,6 +55,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
@@ -62,7 +63,16 @@ import (
 	"github.com/guilt/xet-server/internal/hubserver"
 	"github.com/guilt/xet-server/internal/merklehash"
 	"github.com/guilt/xet-server/internal/ratelimit"
+	"github.com/guilt/xet-server/internal/singleflight"
 )
+
+// CacheStats holds lock-free snapshot counters for proxyhub cache behavior.
+type CacheStats struct {
+	Hits               uint64
+	Misses             uint64
+	StaleFallbacks     uint64
+	SingleflightShared uint64
+}
 
 // Server wraps an embedded *hubserver.Server, filling it from upstream
 // on demand. See the package doc comment for the overall design.
@@ -140,19 +150,23 @@ type Server struct {
 	fileSizeMu        sync.RWMutex
 	fileSizeByXetHash map[merklehash.Hash]int64
 
-	// configMu guards authenticator/rateLimiter, read on every request
-	// while their setters may replace them at runtime.
-	configMu sync.RWMutex
+	// authenticator/rateLimiter use atomic.Pointer so hot-path reads are
+	// lock-free while setters remain safe at runtime.
+	authenticator atomic.Pointer[auth.Authenticator]
+	rateLimiter   atomic.Pointer[ratelimit.Limiter]
 
-	authenticator auth.Authenticator
+	repoInfoFlight singleflight.Group[*hfclient.RepoInfo]
+	treeFlight     singleflight.Group[[]hfclient.TreeEntry]
+	resolveFlight  singleflight.Group[*hfclient.ResolveInfo]
+	xetTokenFlight singleflight.Group[*hfclient.XetToken]
 
-	// rateLimiter, if set via SetRateLimiter, gates every route in this
-	// package by source IP - nil (the default) means unlimited. Same
-	// broader-than-casserver-upload-only rationale as proxycas.Server.
-	// rateLimiter (see its doc comment): every route here, including
-	// reads, can trigger a real outbound call to the real Hub on a cache
-	// miss.
-	rateLimiter *ratelimit.Limiter
+	// UpstreamObserver, if set, records upstream Hub call durations and errors.
+	UpstreamObserver func(kind string, dur time.Duration, err error)
+
+	cacheHits          atomic.Uint64
+	cacheMisses        atomic.Uint64
+	staleFallbacks     atomic.Uint64
+	singleflightShared atomic.Uint64
 }
 
 const casURLCacheKey = "cas-url"
@@ -181,11 +195,28 @@ func New(hubBaseURL, casBaseURL string) *Server {
 		casURLCache:         newTTLCache[string](),
 		accessTokenIndex:    make(map[string]tokenRecord),
 		fileSizeByXetHash:   make(map[merklehash.Hash]int64),
-		authenticator:       auth.NoAuth{},
 	}
+	var noAuth auth.Authenticator = auth.NoAuth{}
+	s.authenticator.Store(&noAuth)
 	s.Embedded = hubserver.New(casBaseURL, s)
 	s.routes()
 	return s
+}
+
+// Stats returns a point-in-time snapshot of cache and coalescing counters.
+func (s *Server) Stats() CacheStats {
+	return CacheStats{
+		Hits:               s.cacheHits.Load(),
+		Misses:             s.cacheMisses.Load(),
+		StaleFallbacks:     s.staleFallbacks.Load(),
+		SingleflightShared: s.singleflightShared.Load(),
+	}
+}
+
+func (s *Server) observeUpstream(kind string, start time.Time, err error) {
+	if s.UpstreamObserver != nil {
+		s.UpstreamObserver(kind, time.Since(start), err)
+	}
 }
 
 // callContext returns a context derived from r's own (bounded by
@@ -281,35 +312,24 @@ func (s *Server) RehydrateFileSizes() {
 // reasoning applies here) AND forwards to Embedded, so its own scope
 // checks stay in sync.
 func (s *Server) SetAuthenticator(a auth.Authenticator) {
-	s.configMu.Lock()
-	s.authenticator = a
-	s.configMu.Unlock()
+	s.authenticator.Store(&a)
 	s.Embedded.SetAuthenticator(a)
 }
 
-// SetRateLimiter installs a per-source-IP rate limiter in front of
-// EVERY route this package serves - see rateLimiter's doc comment on
-// why that's broader than casserver.Server.SetUploadRateLimiter's
-// upload-only scope. Does NOT forward to Embedded: a caller wanting
-// Embedded's own upload rate limiting too should configure it
-// separately via s.Embedded.SetUploadRateLimiter, same as
-// proxycas.Server.SetRateLimiter's contract.
 func (s *Server) SetRateLimiter(l *ratelimit.Limiter) {
-	s.configMu.Lock()
-	s.rateLimiter = l
-	s.configMu.Unlock()
+	s.rateLimiter.Store(l)
 }
 
 func (s *Server) authenticatorSnapshot() auth.Authenticator {
-	s.configMu.RLock()
-	defer s.configMu.RUnlock()
-	return s.authenticator
+	p := s.authenticator.Load()
+	if p == nil {
+		return auth.NoAuth{}
+	}
+	return *p
 }
 
 func (s *Server) rateLimiterSnapshot() *ratelimit.Limiter {
-	s.configMu.RLock()
-	defer s.configMu.RUnlock()
-	return s.rateLimiter
+	return s.rateLimiter.Load()
 }
 
 // requireScope authenticates r against s.authenticator and checks for

@@ -124,6 +124,8 @@ func newXorbStore(dataDir string) (storage.Store, *s3store.Store, error) {
 	snaps := s3store.New(endpoint, bucket, snapPrefix, accessKey, secretKey, region)
 	xorbs.VirtualHost = virtualHost
 	snaps.VirtualHost = virtualHost
+	xorbs.Observe = proxyMetrics.recordS3
+	snaps.Observe = proxyMetrics.recordS3
 	proxyMetrics.s3Enabled.Store(true)
 	return xorbs, snaps, nil
 }
@@ -172,6 +174,14 @@ func saveSnapshots(ctx context.Context, s *s3store.Store, targets []snapshotTarg
 	ready := make([]preparedTarget, 0, len(targets))
 	for _, target := range targets {
 		start := time.Now()
+		if dc, ok := target.snapshotter.(interface{ IsDirty() bool }); ok && !dc.IsDirty() {
+			if _, err := os.Stat(target.path); err == nil {
+				proxyMetrics.recordSnapshot(target.name, "skipped", -1, time.Since(start))
+				proxyMetrics.snapshotDirtySkipped.Add(1)
+				slog.Debug("snapshot clean, skipping marshal", "server", target.name)
+				continue
+			}
+		}
 		if err := target.Snapshot(target.path); err != nil {
 			failed.Store(true)
 			proxyMetrics.recordSnapshot(target.name, "error", -1, time.Since(start))

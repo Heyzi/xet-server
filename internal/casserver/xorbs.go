@@ -10,12 +10,37 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/guilt/xet-server/internal/merklehash"
 	"github.com/guilt/xet-server/internal/storage"
 	"github.com/guilt/xet-server/internal/xorbformat"
 )
+
+type uncheckedPutter interface {
+	PutUnchecked(ctx context.Context, key string, r io.Reader, size int64) (bool, error)
+}
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 256*1024)
+		return &buf
+	},
+}
+
+func copyWithPool(dst io.Writer, src io.Reader) (int64, error) {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
+func (s *Server) putXorb(ctx context.Context, key string, r io.Reader, size int64) (bool, error) {
+	if up, ok := s.xorbs.(uncheckedPutter); ok {
+		return up.PutUnchecked(ctx, key, r, size)
+	}
+	return s.xorbs.Put(ctx, key, r, size)
+}
 
 // httpError writes an HTTP error response and logs it at a level matching
 // its cause: a 5xx reflects a server-side fault worth surfacing at Warn by
@@ -121,7 +146,7 @@ func (s *Server) IngestXorb(ctx context.Context, claimedHash merklehash.Hash, r 
 	defer os.Remove(tmp.Name())
 	defer tmp.Close()
 
-	size, err := io.Copy(tmp, r)
+	size, err := copyWithPool(tmp, r)
 	if err != nil {
 		return false, fmt.Errorf("read xorb body: %w", err)
 	}
@@ -140,9 +165,25 @@ func (s *Server) IngestXorb(ctx context.Context, claimedHash merklehash.Hash, r 
 	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		return false, fmt.Errorf("store xorb: %w", err)
 	}
+	return s.storePreparedXorb(ctx, claimedHash, footer, tmp, size)
+}
+
+// IngestXorbPrepared stores and indexes a xorb whose footer and content
+// hash have already been verified by the caller, avoiding an extra staging
+// temp file and a second DeriveFooter pass.
+func (s *Server) IngestXorbPrepared(ctx context.Context, claimedHash merklehash.Hash, footer xorbformat.FooterV1, r io.Reader, size int64) (written bool, err error) {
+	return s.storePreparedXorb(ctx, claimedHash, footer, r, size)
+}
+
+func (s *Server) storePreparedXorb(ctx context.Context, claimedHash merklehash.Hash, footer xorbformat.FooterV1, r io.Reader, size int64) (written bool, err error) {
 	s.gcMu.RLock()
 	defer s.gcMu.RUnlock()
-	written, err = s.xorbs.Put(ctx, claimedHash.Hex(), tmp, size)
+	alreadyIndexed := s.HasXorbFooter(claimedHash)
+	if alreadyIndexed {
+		written, err = s.xorbs.Put(ctx, claimedHash.Hex(), r, size)
+	} else {
+		written, err = s.putXorb(ctx, claimedHash.Hex(), r, size)
+	}
 	if err != nil {
 		return false, fmt.Errorf("store xorb: %w", err)
 	}
@@ -152,6 +193,7 @@ func (s *Server) IngestXorb(ctx context.Context, claimedHash merklehash.Hash, r 
 	s.xorbRawLength[claimedHash] = size
 	s.xorbLastAccess[claimedHash] = time.Now()
 	s.xorbMu.Unlock()
+	s.markDirty()
 
 	return written, nil
 }
@@ -236,7 +278,7 @@ func (s *Server) handleFetchXorb(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
 		w.WriteHeader(http.StatusPartialContent)
 	}
-	io.Copy(w, data)
+	copyWithPool(w, data)
 }
 
 func (s *Server) handleHeadXorb(w http.ResponseWriter, r *http.Request) {

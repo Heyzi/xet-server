@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
@@ -76,6 +77,9 @@ type Server struct {
 	// activity elsewhere.
 	mu    sync.RWMutex
 	repos map[repoKey]*repoState
+
+	dirty    atomic.Uint64
+	savedGen atomic.Uint64
 
 	// configMu guards authenticator/minter/tokenTTL, which handlers read
 	// while their setters may replace them at runtime (SetAuthenticator is

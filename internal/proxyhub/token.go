@@ -44,17 +44,39 @@ func (s *Server) handleXetToken(w http.ResponseWriter, r *http.Request, repoType
 	// credentialFingerprint.
 	key := cacheKey(repoType, repoID, revision, strconv.Itoa(int(kind)), credentialFingerprint(r))
 
-	tok, err := fetchTokenCache(s.NoCache, s.xetTokenCache, s.CacheTTL, key,
-		func() (*hfclient.XetToken, error) {
-			callCtx, cancel := s.callContext(r)
-			defer cancel()
-			return s.Hub.GetXetToken(callCtx, cred, repoType, repoID, revision, kind)
-		},
-	)
+	if !s.NoCache {
+		if value, present, fresh := s.xetTokenCache.Get(key, s.CacheTTL); present && fresh && tokenUsable(value) {
+			s.cacheHits.Add(1)
+			s.recordAndWriteToken(w, value, key, cred, repoType, repoID, revision, kind)
+			return
+		}
+		s.cacheMisses.Add(1)
+	}
+
+	tok, err, shared := s.xetTokenFlight.Do(key, func() (*hfclient.XetToken, error) {
+		return fetchTokenCache(s.NoCache, s.xetTokenCache, s.CacheTTL, key,
+			func() (*hfclient.XetToken, error) {
+				callCtx, cancel := s.callContext(r)
+				defer cancel()
+				start := time.Now()
+				res, err := s.Hub.GetXetToken(callCtx, cred, repoType, repoID, revision, kind)
+				s.observeUpstream("hub_xet_token", start, err)
+				return res, err
+			},
+		)
+	})
+	if shared {
+		s.singleflightShared.Add(1)
+	}
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
 	}
+
+	s.recordAndWriteToken(w, tok, key, cred, repoType, repoID, revision, kind)
+}
+
+func (s *Server) recordAndWriteToken(w http.ResponseWriter, tok *hfclient.XetToken, key string, cred auth.CredentialHelper, repoType, repoID, revision string, kind hfclient.XetTokenKind) {
 
 	if tok.CasURL != "" {
 		// Recorded regardless of NoCache: this is routing state (which

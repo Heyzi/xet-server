@@ -21,6 +21,7 @@ import (
 type CASClient struct {
 	BaseURL string
 	HTTP    *http.Client
+	CDNHTTP *http.Client
 }
 
 // NewCASClient returns a CASClient targeting baseURL - normally a Hub
@@ -28,7 +29,7 @@ type CASClient struct {
 // defaults on its own (see the package doc comment on why there is no
 // DefaultCASURL constant paralleling DefaultHubURL).
 func NewCASClient(baseURL string) *CASClient {
-	return &CASClient{BaseURL: baseURL, HTTP: defaultHTTPClient}
+	return &CASClient{BaseURL: baseURL, HTTP: defaultHTTPClient, CDNHTTP: defaultCDNHTTPClient}
 }
 
 // httpClient returns c.HTTP, or defaultHTTPClient (see hfclient.go) if
@@ -41,6 +42,16 @@ func (c *CASClient) httpClient() *http.Client {
 		return c.HTTP
 	}
 	return defaultHTTPClient
+}
+
+func (c *CASClient) cdnHTTPClient() *http.Client {
+	if c.CDNHTTP != nil {
+		return c.CDNHTTP
+	}
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return defaultCDNHTTPClient
 }
 
 func (c *CASClient) casDo(ctx context.Context, cred auth.CredentialHelper, method, url string, headers map[string]string, body io.Reader) (*http.Response, error) {
@@ -118,7 +129,7 @@ func (c *CASClient) FetchPresigned(ctx context.Context, url, rangeHeader string)
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
-	return c.httpClient().Do(req)
+	return c.cdnHTTPClient().Do(req)
 }
 
 // FetchReconstruction calls GET /v1/reconstructions/{file_id} (or

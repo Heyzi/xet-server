@@ -167,6 +167,7 @@ func (s *Server) indexShard(body []byte, shardHash merklehash.Hash) error {
 		}
 	}
 	s.chunkDedupMu.Unlock()
+	s.markDirty()
 	slog.Debug("shard chunk-dedup index updated", "newChunkEntries", chunkCount, "shardHash", shardHash.Hex())
 
 	return nil

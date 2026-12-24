@@ -2,18 +2,19 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
 	"runtime"
+	"runtime/metrics"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/guilt/xet-server/internal/storage/s3store"
+	"github.com/guilt/xet-server/internal/proxycas"
+	"github.com/guilt/xet-server/internal/proxyhub"
 )
 
 var durationBuckets = [...]float64{
@@ -70,6 +71,23 @@ type snapshotTargetMetrics struct {
 	lastDurBits   atomic.Uint64
 }
 
+type opMetrics struct {
+	total       atomic.Uint64
+	errors      atomic.Uint64
+	histBuckets [len(durationBuckets) + 1]atomic.Uint64
+	histNanos   atomic.Int64
+}
+
+func (o *opMetrics) observe(dur time.Duration, err error) {
+	o.total.Add(1)
+	if err != nil {
+		o.errors.Add(1)
+	}
+	i := sort.SearchFloat64s(durationBuckets[:], dur.Seconds())
+	o.histBuckets[i].Add(1)
+	o.histNanos.Add(dur.Nanoseconds())
+}
+
 type metricsState struct {
 	startTime time.Time
 	s3Enabled atomic.Bool
@@ -77,18 +95,23 @@ type metricsState struct {
 	cas *portMetrics
 	hub *portMetrics
 
+	casStats func() proxycas.CacheStats
+	hubStats func() proxyhub.CacheStats
+
+	upstreamMu  sync.RWMutex
+	upstreamOps map[string]*opMetrics
+
+	s3Mu  sync.RWMutex
+	s3Ops map[string]*opMetrics
+
 	snapMu      sync.RWMutex
 	snapTargets map[string]*snapshotTargetMetrics
 
-	snapshotCycleOK   atomic.Bool
-	snapshotCycleTS   atomic.Int64
-	snapshotGetRetry  atomic.Uint64
-	snapshotPutRetry  atomic.Uint64
-	bucketBytes       atomic.Int64
-	bucketSnapBytes   atomic.Int64
-	bucketPollTS      atomic.Int64
-	bucketPollErrors  atomic.Uint64
-	bucketPollSuccess atomic.Bool
+	snapshotCycleOK      atomic.Bool
+	snapshotCycleTS      atomic.Int64
+	snapshotGetRetry     atomic.Uint64
+	snapshotPutRetry     atomic.Uint64
+	snapshotDirtySkipped atomic.Uint64
 }
 
 var proxyMetrics = newMetricsState()
@@ -98,10 +121,37 @@ func newMetricsState() *metricsState {
 		startTime:   time.Now(),
 		cas:         &portMetrics{name: "cas"},
 		hub:         &portMetrics{name: "hub"},
+		upstreamOps: make(map[string]*opMetrics),
+		s3Ops:       make(map[string]*opMetrics),
 		snapTargets: make(map[string]*snapshotTargetMetrics),
 	}
 	m.snapshotCycleOK.Store(true)
 	return m
+}
+
+func getOrCreateOp(mu *sync.RWMutex, m map[string]*opMetrics, key string) *opMetrics {
+	mu.RLock()
+	op, ok := m[key]
+	mu.RUnlock()
+	if ok {
+		return op
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if op, ok = m[key]; ok {
+		return op
+	}
+	op = &opMetrics{}
+	m[key] = op
+	return op
+}
+
+func (m *metricsState) recordUpstream(kind string, dur time.Duration, err error) {
+	getOrCreateOp(&m.upstreamMu, m.upstreamOps, kind).observe(dur, err)
+}
+
+func (m *metricsState) recordS3(op string, dur time.Duration, err error) {
+	getOrCreateOp(&m.s3Mu, m.s3Ops, op).observe(dur, err)
 }
 
 func (m *metricsState) port(name string) *portMetrics {
@@ -184,12 +234,17 @@ func instrumentHandler(port string, next http.Handler) http.Handler {
 		defer pm.inFlight.Add(-1)
 
 		start := time.Now()
-		slog.Debug("request received", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
+		debugOn := slog.Default().Enabled(r.Context(), slog.LevelDebug)
+		if debugOn {
+			slog.Debug("request received", "method", r.Method, "path", r.URL.Path, "remote", r.RemoteAddr)
+		}
 		mw := &metricsResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(mw, r)
 
 		dur := time.Since(start)
-		slog.Debug("request completed", "method", r.Method, "path", r.URL.Path, "status", mw.status, "duration", dur)
+		if debugOn {
+			slog.Debug("request completed", "method", r.Method, "path", r.URL.Path, "status", mw.status, "duration", dur)
+		}
 		pm.addDuration(dur)
 		pm.bytes.Add(mw.bytes)
 		if mw.status >= 400 {
@@ -200,58 +255,6 @@ func instrumentHandler(port string, next http.Handler) http.Handler {
 			pm.requests[methodIndex(r.Method)][classIdx].Add(1)
 		}
 	})
-}
-
-func startBucketMetricsLoop(ctx context.Context, xorbsStore interface{}, snaps *s3store.Store) {
-	if snaps == nil {
-		return
-	}
-	xorbs, _ := xorbsStore.(*s3store.Store)
-	if xorbs == nil {
-		return
-	}
-	const pollInterval = 5 * time.Minute
-	go func() {
-		pollBucketUsage(ctx, xorbs, snaps)
-		ticker := time.NewTicker(pollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				pollBucketUsage(ctx, xorbs, snaps)
-			}
-		}
-	}()
-}
-
-func pollBucketUsage(ctx context.Context, xorbs, snaps *s3store.Store) {
-	pollCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	var hadErr bool
-	if total, err := xorbs.TotalBytes(pollCtx); err != nil {
-		hadErr = true
-		slog.Warn("bucket usage poll failed", "store", "xorbs", "error", err)
-	} else {
-		proxyMetrics.bucketBytes.Store(total)
-	}
-	if snaps != nil {
-		if total, err := snaps.TotalBytes(pollCtx); err != nil {
-			hadErr = true
-			slog.Warn("bucket usage poll failed", "store", "snapshots", "error", err)
-		} else {
-			proxyMetrics.bucketSnapBytes.Store(total)
-		}
-	}
-	proxyMetrics.bucketPollTS.Store(time.Now().Unix())
-	if hadErr {
-		proxyMetrics.bucketPollErrors.Add(1)
-		proxyMetrics.bucketPollSuccess.Store(false)
-	} else {
-		proxyMetrics.bucketPollSuccess.Store(true)
-	}
 }
 
 func metricsHandler() http.HandlerFunc {
@@ -267,10 +270,6 @@ func metricsHandler() http.HandlerFunc {
 		cycleOK := 0
 		if proxyMetrics.snapshotCycleOK.Load() {
 			cycleOK = 1
-		}
-		pollOK := 0
-		if proxyMetrics.bucketPollSuccess.Load() {
-			pollOK = 1
 		}
 
 		// Service state
@@ -315,7 +314,37 @@ func metricsHandler() http.HandlerFunc {
 			fmt.Fprintf(&b, "xet_proxy_http_request_duration_seconds_count{port=%q} %d\n", pm.name, count)
 		}
 
+		// Cache & singleflight
+		if proxyMetrics.casStats != nil {
+			cs := proxyMetrics.casStats()
+			fmt.Fprintf(&b, "# HELP xet_proxy_cache_hits_total Total cache hits.\n# TYPE xet_proxy_cache_hits_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"cas_xorb\"} %d\n", cs.XorbHits)
+			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"cas_recon\"} %d\n", cs.ReconHits)
+			fmt.Fprintf(&b, "# HELP xet_proxy_cache_misses_total Total cache misses.\n# TYPE xet_proxy_cache_misses_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"cas_xorb\"} %d\n", cs.XorbMisses)
+			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
+			fmt.Fprintf(&b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
+			fmt.Fprintf(&b, "# HELP xet_proxy_singleflight_shared_total Total duplicate in-flight requests coalesced.\n# TYPE xet_proxy_singleflight_shared_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
+		}
+		if proxyMetrics.hubStats != nil {
+			hs := proxyMetrics.hubStats()
+			fmt.Fprintf(&b, "xet_proxy_cache_hits_total{layer=\"hub\"} %d\n", hs.Hits)
+			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"hub\"} %d\n", hs.Misses)
+			fmt.Fprintf(&b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
+			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
+		}
+
+		// Upstream calls
+		writeOpMetrics(&b, "xet_proxy_upstream", "kind", &proxyMetrics.upstreamMu, proxyMetrics.upstreamOps)
+		// S3 operations
+		writeOpMetrics(&b, "xet_proxy_s3", "op", &proxyMetrics.s3Mu, proxyMetrics.s3Ops)
+
 		// Snapshots
+		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_dirty_skipped_total Total snapshot cycles skipped because state was clean.\n# TYPE xet_proxy_snapshot_dirty_skipped_total counter\n")
+		fmt.Fprintf(&b, "xet_proxy_snapshot_dirty_skipped_total %d\n", proxyMetrics.snapshotDirtySkipped.Load())
 		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_cycle_ok 1 if the last snapshot cycle succeeded for all targets.\n# TYPE xet_proxy_snapshot_last_cycle_ok gauge\nxet_proxy_snapshot_last_cycle_ok %d\n", cycleOK)
 		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_last_cycle_timestamp_seconds Unix timestamp of the last snapshot cycle.\n# TYPE xet_proxy_snapshot_last_cycle_timestamp_seconds gauge\nxet_proxy_snapshot_last_cycle_timestamp_seconds %d\n", proxyMetrics.snapshotCycleTS.Load())
 		fmt.Fprintf(&b, "# HELP xet_proxy_snapshot_retries_total Total snapshot transfer retries.\n# TYPE xet_proxy_snapshot_retries_total counter\n")
@@ -343,25 +372,60 @@ func metricsHandler() http.HandlerFunc {
 		}
 		proxyMetrics.snapMu.RUnlock()
 
-		// Bucket usage (polled in background every 5m)
-		fmt.Fprintf(&b, "# HELP xet_proxy_bucket_bytes Total bytes stored under S3_PREFIX.\n# TYPE xet_proxy_bucket_bytes gauge\nxet_proxy_bucket_bytes %d\n", proxyMetrics.bucketBytes.Load())
-		fmt.Fprintf(&b, "# HELP xet_proxy_bucket_snapshots_bytes Total bytes stored under S3_SNAPSHOT_PREFIX.\n# TYPE xet_proxy_bucket_snapshots_bytes gauge\nxet_proxy_bucket_snapshots_bytes %d\n", proxyMetrics.bucketSnapBytes.Load())
-		fmt.Fprintf(&b, "# HELP xet_proxy_bucket_last_poll_timestamp_seconds Unix timestamp of the last bucket usage poll.\n# TYPE xet_proxy_bucket_last_poll_timestamp_seconds gauge\nxet_proxy_bucket_last_poll_timestamp_seconds %d\n", proxyMetrics.bucketPollTS.Load())
-		fmt.Fprintf(&b, "# HELP xet_proxy_bucket_poll_success 1 if the last bucket usage poll succeeded.\n# TYPE xet_proxy_bucket_poll_success gauge\nxet_proxy_bucket_poll_success %d\n", pollOK)
-		fmt.Fprintf(&b, "# HELP xet_proxy_bucket_poll_errors_total Total failed bucket usage polls.\n# TYPE xet_proxy_bucket_poll_errors_total counter\nxet_proxy_bucket_poll_errors_total %d\n", proxyMetrics.bucketPollErrors.Load())
-
-		// Go runtime (sampled only on scrape)
-		var ms runtime.MemStats
-		runtime.ReadMemStats(&ms)
+		// Go runtime (lock-free via runtime/metrics, no STW ReadMemStats pause)
+		samples := []metrics.Sample{
+			{Name: "/memory/classes/heap/objects:bytes"},
+			{Name: "/memory/classes/heap/free:bytes"},
+			{Name: "/memory/classes/heap/released:bytes"},
+			{Name: "/memory/classes/total:bytes"},
+			{Name: "/gc/cycles/total:gc-cycles"},
+			{Name: "/sched/goroutines:goroutines"},
+		}
+		metrics.Read(samples)
+		val := func(i int) uint64 {
+			if samples[i].Value.Kind() == metrics.KindUint64 {
+				return samples[i].Value.Uint64()
+			}
+			return 0
+		}
+		heapInuse := val(0)
+		heapSys := val(0) + val(1) + val(2)
 		fmt.Fprintf(&b, "# HELP go_goroutines Number of goroutines currently existing.\n# TYPE go_goroutines gauge\ngo_goroutines %d\n", runtime.NumGoroutine())
-		fmt.Fprintf(&b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", ms.Alloc)
-		fmt.Fprintf(&b, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n# TYPE go_memstats_heap_inuse_bytes gauge\ngo_memstats_heap_inuse_bytes %d\n", ms.HeapInuse)
-		fmt.Fprintf(&b, "# HELP go_memstats_heap_sys_bytes Number of heap bytes obtained from system.\n# TYPE go_memstats_heap_sys_bytes gauge\ngo_memstats_heap_sys_bytes %d\n", ms.HeapSys)
-		fmt.Fprintf(&b, "# HELP go_memstats_sys_bytes Number of bytes obtained from system.\n# TYPE go_memstats_sys_bytes gauge\ngo_memstats_sys_bytes %d\n", ms.Sys)
-		fmt.Fprintf(&b, "# HELP go_gc_cycles_total Total number of completed GC cycles.\n# TYPE go_gc_cycles_total counter\ngo_gc_cycles_total %d\n", ms.NumGC)
-		fmt.Fprintf(&b, "# HELP go_gc_pause_seconds_sum Total GC pause duration in seconds.\n# TYPE go_gc_pause_seconds_sum counter\ngo_gc_pause_seconds_sum %.6f\n", float64(ms.PauseTotalNs)/1e9)
+		fmt.Fprintf(&b, "# HELP go_memstats_alloc_bytes Number of bytes allocated and still in use.\n# TYPE go_memstats_alloc_bytes gauge\ngo_memstats_alloc_bytes %d\n", heapInuse)
+		fmt.Fprintf(&b, "# HELP go_memstats_heap_inuse_bytes Number of heap bytes that are in use.\n# TYPE go_memstats_heap_inuse_bytes gauge\ngo_memstats_heap_inuse_bytes %d\n", heapInuse)
+		fmt.Fprintf(&b, "# HELP go_memstats_heap_sys_bytes Number of heap bytes obtained from system.\n# TYPE go_memstats_heap_sys_bytes gauge\ngo_memstats_heap_sys_bytes %d\n", heapSys)
+		fmt.Fprintf(&b, "# HELP go_memstats_sys_bytes Number of bytes obtained from system.\n# TYPE go_memstats_sys_bytes gauge\ngo_memstats_sys_bytes %d\n", val(3))
+		fmt.Fprintf(&b, "# HELP go_gc_cycles_total Total number of completed GC cycles.\n# TYPE go_gc_cycles_total counter\ngo_gc_cycles_total %d\n", val(4))
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write(b.Bytes())
+	}
+}
+
+func writeOpMetrics(b *bytes.Buffer, prefix, labelName string, mu *sync.RWMutex, ops map[string]*opMetrics) {
+	mu.RLock()
+	defer mu.RUnlock()
+	if len(ops) == 0 {
+		return
+	}
+	fmt.Fprintf(b, "# HELP %s_requests_total Total operations completed.\n# TYPE %s_requests_total counter\n", prefix, prefix)
+	for k, op := range ops {
+		fmt.Fprintf(b, "%s_requests_total{%s=%q} %d\n", prefix, labelName, k, op.total.Load())
+	}
+	fmt.Fprintf(b, "# HELP %s_errors_total Total operations returning an error.\n# TYPE %s_errors_total counter\n", prefix, prefix)
+	for k, op := range ops {
+		fmt.Fprintf(b, "%s_errors_total{%s=%q} %d\n", prefix, labelName, k, op.errors.Load())
+	}
+	fmt.Fprintf(b, "# HELP %s_duration_seconds Operation latency histogram.\n# TYPE %s_duration_seconds histogram\n", prefix, prefix)
+	for k, op := range ops {
+		var count uint64
+		for i, bound := range durationBuckets {
+			count += op.histBuckets[i].Load()
+			fmt.Fprintf(b, "%s_duration_seconds_bucket{%s=%q,le=\"%g\"} %d\n", prefix, labelName, k, bound, count)
+		}
+		count += op.histBuckets[len(durationBuckets)].Load()
+		fmt.Fprintf(b, "%s_duration_seconds_bucket{%s=%q,le=\"+Inf\"} %d\n", prefix, labelName, k, count)
+		fmt.Fprintf(b, "%s_duration_seconds_sum{%s=%q} %.6f\n", prefix, labelName, k, time.Duration(op.histNanos.Load()).Seconds())
+		fmt.Fprintf(b, "%s_duration_seconds_count{%s=%q} %d\n", prefix, labelName, k, count)
 	}
 }

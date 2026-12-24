@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -149,8 +150,16 @@ func TestAllow_PrunesFullyRefilledStaleBucketsAfterPruneEvery(t *testing.T) {
 	clock := withClock(l, time.Now())
 
 	l.Allow("1.2.3.4")
-	if _, ok := l.buckets["1.2.3.4"]; !ok {
+	sh := l.shardFor("1.2.3.4")
+	if _, ok := sh.buckets["1.2.3.4"]; !ok {
 		t.Fatal("bucket for 1.2.3.4 missing immediately after its own Allow call")
+	}
+
+	// Pick a different key that maps to the same shard so driving pruneEvery
+	// Allow calls actually triggers a prune sweep on that shard.
+	other := "9.9.9.9"
+	for i := 0; l.shardFor(other) != sh; i++ {
+		other = fmt.Sprintf("10.0.%d.%d", i/256, i%256)
 	}
 
 	// Advance well past a full refill for the stale key, then drive
@@ -158,10 +167,10 @@ func TestAllow_PrunesFullyRefilledStaleBucketsAfterPruneEvery(t *testing.T) {
 	// and trigger a sweep.
 	clock.Advance(10 * time.Second)
 	for i := 0; i < pruneEvery; i++ {
-		l.Allow("9.9.9.9")
+		l.Allow(other)
 	}
 
-	if _, ok := l.buckets["1.2.3.4"]; ok {
+	if _, ok := sh.buckets["1.2.3.4"]; ok {
 		t.Error("bucket for 1.2.3.4 still present after a prune sweep well past its full refill time")
 	}
 	// Pruning must never affect behavior: a fresh Allow for the pruned
@@ -186,7 +195,7 @@ func TestAllow_NeverPrunesWithZeroRefillRate(t *testing.T) {
 		l.Allow("9.9.9.9")
 	}
 
-	if _, ok := l.buckets["1.2.3.4"]; !ok {
+	if _, ok := l.shardFor("1.2.3.4").buckets["1.2.3.4"]; !ok {
 		t.Error("bucket for 1.2.3.4 was pruned despite RefillPerSecond <= 0 (can never legitimately refill)")
 	}
 	if l.Allow("1.2.3.4") {

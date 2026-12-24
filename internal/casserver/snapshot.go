@@ -94,6 +94,7 @@ const snapshotVersion = 2
 // slightly before or after this snapshot was taken" - which is already
 // true of any periodic snapshot regardless of locking strategy.
 func (s *Server) Snapshot(path string) error {
+	gen := s.dirty.Load()
 	snap := snapshot{Version: snapshotVersion}
 
 	s.fileReconMu.RLock()
@@ -162,6 +163,7 @@ func (s *Server) Snapshot(path string) error {
 		os.Remove(tmpName)
 		return fmt.Errorf("casserver: rename snapshot into place: %w", err)
 	}
+	s.savedGen.Store(gen)
 	return nil
 }
 

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
@@ -32,15 +33,26 @@ func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request, repoType
 	}
 
 	if s.treeFreshness.Fresh(key, s.CacheTTL) && s.Embedded.HasRevision(repoType, repoID, revision) {
+		s.cacheHits.Add(1)
 		s.Embedded.ServeHTTP(w, r)
 		return
 	}
+	s.cacheMisses.Add(1)
 
-	entries, err := s.Hub.ListTree(r.Context(), cred, repoType, repoID, revision)
+	entries, err, shared := s.treeFlight.Do(key, func() ([]hfclient.TreeEntry, error) {
+		start := time.Now()
+		res, err := s.Hub.ListTree(r.Context(), cred, repoType, repoID, revision)
+		s.observeUpstream("hub_tree", start, err)
+		return res, err
+	})
+	if shared {
+		s.singleflightShared.Add(1)
+	}
 	if err != nil {
 		// Only this credential's own prior successful fetch may back a
 		// stale serve - see handleRepoInfo's identical note.
 		if !isAuthFailure(err) && s.Embedded.HasRevision(repoType, repoID, revision) {
+			s.staleFallbacks.Add(1)
 			s.Embedded.ServeHTTP(w, r)
 			return
 		}

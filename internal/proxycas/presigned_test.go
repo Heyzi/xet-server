@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/guilt/xet-server/internal/reconwire"
@@ -21,10 +22,13 @@ import (
 // cdnRangeServer serves blob at /blob, honoring inclusive-end single Range
 // headers, recording every range it was asked for.
 func cdnRangeServer(blob []byte) (*httptest.Server, *[]string) {
+	var mu sync.Mutex
 	var ranges []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rh := r.Header.Get("Range")
+		mu.Lock()
 		ranges = append(ranges, rh)
+		mu.Unlock()
 		var start, end int
 		fmt.Sscanf(rh, "bytes=%d-%d", &start, &end)
 		if end >= len(blob) {

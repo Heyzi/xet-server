@@ -49,6 +49,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/guilt/xet-server/internal/auth"
@@ -170,7 +171,21 @@ type Server struct {
 	// keep each map consistent on its own; this one keeps a shard from
 	// being indexed halfway through a rebuild that would then forget it.
 	gcMu sync.RWMutex
+
+	// dirty/savedGen track whether any persistable index mutated since
+	// the last successful Snapshot so periodic checkpoints can skip
+	// expensive json.Marshal + disk I/O when nothing changed.
+	dirty    atomic.Uint64
+	savedGen atomic.Uint64
 }
+
+func (s *Server) markDirty() { s.dirty.Add(1) }
+
+// IsDirty reports whether any index changed since the last completed Snapshot.
+func (s *Server) IsDirty() bool { return s.dirty.Load() != s.savedGen.Load() }
+
+// Generation returns the current mutation generation counter.
+func (s *Server) Generation() uint64 { return s.dirty.Load() }
 
 func New(xorbs storage.Store) *Server {
 	s := &Server{
@@ -231,6 +246,7 @@ func (s *Server) ForgetKey(key string) {
 	delete(s.xorbLastAccess, hash)
 	delete(s.xorbInFlight, hash)
 	s.xorbMu.Unlock()
+	s.markDirty()
 }
 
 // SetEvictionStats wires an eviction.Sweeper's Stats method into GET

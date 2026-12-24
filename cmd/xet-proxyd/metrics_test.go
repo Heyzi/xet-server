@@ -27,9 +27,6 @@ func TestMetricsHandlerAndInstrumentation(t *testing.T) {
 
 	proxyMetrics.recordSnapshot("proxycas", "ok", 1024, 150*time.Millisecond)
 	proxyMetrics.recordSnapshot("proxycas", "skipped", 1024, 5*time.Millisecond)
-	proxyMetrics.bucketBytes.Store(4096)
-	proxyMetrics.bucketSnapBytes.Store(2048)
-	proxyMetrics.bucketPollSuccess.Store(true)
 
 	mRec := httptest.NewRecorder()
 	metricsHandler().ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -46,9 +43,6 @@ func TestMetricsHandlerAndInstrumentation(t *testing.T) {
 		`xet_proxy_snapshot_saves_total{target="proxycas",result="ok"} 1`,
 		`xet_proxy_snapshot_saves_total{target="proxycas",result="skipped"} 1`,
 		`xet_proxy_snapshot_last_size_bytes{target="proxycas"} 1024`,
-		"xet_proxy_bucket_bytes 4096",
-		"xet_proxy_bucket_snapshots_bytes 2048",
-		"xet_proxy_bucket_poll_success 1",
 		"go_goroutines ",
 		"go_memstats_heap_inuse_bytes ",
 	} {

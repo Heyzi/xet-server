@@ -56,24 +56,51 @@ var defaultHTTPClient = &http.Client{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		ForceAttemptHTTP2:     true,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		// Bound and reuse upstream connections. A many-file mirror (a
-		// 248k-file speech dataset, for example) makes one resolve/xet-token/
-		// reconstruction/xorb request per file; with the default two idle
-		// connections per host, Go opens a fresh connection for nearly every
-		// concurrent request and closes it immediately afterward. On Windows
-		// that churns through ephemeral ports until dials fail with
-		// "Only one usage of each socket address ...", which surfaced as
-		// spurious reconstruction 502s during a long mirror. Keep a healthy
-		// idle pool and cap concurrent connections per host so requests queue
-		// instead of exhausting the local port range.
-		MaxIdleConns:        256,
-		MaxIdleConnsPerHost: 64,
-		MaxConnsPerHost:     64,
-		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		ReadBufferSize:        64 * 1024,
+		WriteBufferSize:       64 * 1024,
 	},
+}
+
+// defaultCDNHTTPClient is a dedicated pool for presigned CDN/object-storage
+// xorb downloads so high-concurrency byte transfers do not contend with or
+// exhaust the Hub/CAS API connection limit.
+var defaultCDNHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   128,
+		MaxConnsPerHost:       256,
+		IdleConnTimeout:       90 * time.Second,
+		ReadBufferSize:        128 * 1024,
+		WriteBufferSize:       128 * 1024,
+	},
+}
+
+func stopCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+var defaultNoCrossRedirectClient = &http.Client{
+	Transport:     defaultHTTPClient.Transport,
+	CheckRedirect: stopCrossOriginRedirect,
 }
 
 // DefaultHubURL is the real Hugging Face Hub's base URL, used when no
@@ -444,22 +471,12 @@ func resolveURLPrefix(repoType string) string {
 // redirect, so it is still followed exactly as before.
 func (c *Client) doResolve(ctx context.Context, cred auth.CredentialHelper, method, url string) (*http.Response, error) {
 	httpClient := c.httpClient()
-	transport := httpClient.Transport
-	if transport == nil {
-		// A caller that supplied a bare &http.Client{} would otherwise
-		// fall through to http.DefaultTransport's unbounded
-		// dial/TLS/response-header behavior here; keep this resolve path
-		// on the same bounded transport the rest of the client uses.
-		transport = defaultHTTPClient.Transport
-	}
-	noCrossRedirect := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
+	noCrossRedirect := defaultNoCrossRedirectClient
+	if httpClient.Transport != nil && httpClient.Transport != defaultHTTPClient.Transport {
+		noCrossRedirect = &http.Client{
+			Transport:     httpClient.Transport,
+			CheckRedirect: stopCrossOriginRedirect,
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, nil)
 	if err != nil {
