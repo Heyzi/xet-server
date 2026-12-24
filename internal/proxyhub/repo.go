@@ -6,6 +6,7 @@ package proxyhub
 // /api/{repo_type}s/{repo_id}/branch/{branch} (uncached write-through).
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -98,7 +99,8 @@ func (s *Server) handleRepoInfo(w http.ResponseWriter, r *http.Request, repoType
 	}
 	s.cacheMisses.Add(1)
 
-	info, err, shared := s.repoInfoFlight.Do(key, func() (*hfclient.RepoInfo, error) {
+	info, err, shared := s.repoInfoFlight.DoContext(r.Context(), key, func(ctx context.Context) (*hfclient.RepoInfo, error) {
+		r := r.WithContext(ctx)
 		callCtx, cancel := s.callContext(r)
 		defer cancel()
 		start := time.Now()

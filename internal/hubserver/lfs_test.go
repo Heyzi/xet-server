@@ -500,9 +500,9 @@ func TestParseLFSRange(t *testing.T) {
 		{"items=0-1", 0, 0, false, false},
 	}
 	for _, c := range cases {
-		s, e, has, err := parseLFSRange(c.header, 100)
+		s, e, has, err := ParseLFSRange(c.header, 100)
 		if (err != nil) != c.isErr || has != c.has || (has && (s != c.start || e != c.end)) {
-			t.Errorf("parseLFSRange(%q) = %d, %d, %v, %v; want %d, %d, %v, err=%v", c.header, s, e, has, err, c.start, c.end, c.has, c.isErr)
+			t.Errorf("ParseLFSRange(%q) = %d, %d, %v, %v; want %d, %d, %v, err=%v", c.header, s, e, has, err, c.start, c.end, c.has, c.isErr)
 		}
 	}
 }

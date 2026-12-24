@@ -1,15 +1,8 @@
 package proxyhub
 
-// resolve.go implements the cached read path for HEAD (and, minimally,
-// GET) /{repo_id}/resolve/{revision}/{filename}, serving from Embedded
-// (a real *hubserver.Server) once the file is known and fresh -
-// matching internal/hubserver's own handleResolve byte-for-byte,
-// including its X-Xet-Refresh-Route header: Embedded's own
-// refreshRouteURL already builds that from the incoming request's own
-// Host, which is already this proxy's own address, not the real Hub's -
-// so no rewrite step is needed here at all.
-
+// HEAD negotiates Xet. Direct HTTP GET uses download.go.
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
@@ -63,7 +56,8 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 	}
 	s.cacheMisses.Add(1)
 
-	info, err, shared := s.resolveFlight.Do(key, func() (*hfclient.ResolveInfo, error) {
+	info, err, shared := s.resolveFlight.DoContext(r.Context(), key, func(ctx context.Context) (*hfclient.ResolveInfo, error) {
+		r := r.WithContext(ctx)
 		callCtx, cancel := s.callContext(r)
 		defer cancel()
 		start := time.Now()
@@ -75,9 +69,20 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request, repoType,
 		s.singleflightShared.Add(1)
 	}
 	if err != nil {
+		if !transient(err) && s.downloads != nil {
+			if s.downloads.invalidate(s.indexPath(r, r.URL.EscapedPath())) {
+				s.dlMetrics.invalidations[DownloadSourceResolveHead].Add(1)
+			}
+			writeUpstreamError(w, err)
+			return
+		}
+		if transient(err) && s.cachedHead(w, r) {
+			return
+		}
 		// Only this credential's own prior successful fetch may back a
 		// stale serve - see handleRepoInfo's identical note.
-		if !isAuthFailure(err) && s.Embedded.HasFile(repoType, repoID, revision, filename) {
+		_, known, _ := s.resolveFreshness.Get(key, -1)
+		if !isAuthFailure(err) && (known || treeKnown || s.downloads == nil) && s.Embedded.HasFile(repoType, repoID, revision, filename) {
 			s.staleFallbacks.Add(1)
 			s.Embedded.ServeHTTP(w, r)
 			return

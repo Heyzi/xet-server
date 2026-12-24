@@ -142,12 +142,18 @@ func main() {
 		resolvedCASURL = "http://localhost" + *addr
 	}
 	hubSrv := proxyhub.New(resolvedUpstreamHubURL, resolvedCASURL)
+	if !*noCache {
+		if err := hubSrv.EnableDownloads(xorbStore, filepath.Join(*dataDir, "downloads")); err != nil {
+			log.Fatal(err)
+		}
+	}
 	hubSrv.SetAuthenticator(authenticator)
 	hubSrv.NoCache = *noCache
 	hubSrv.CacheTTL = *cacheTTL
 	hubSrv.MetadataCallTimeout = *metadataCallTimeout
 	hubSrv.UpstreamObserver = proxyMetrics.recordUpstream
 	proxyMetrics.hubStats = hubSrv.Stats
+	proxyMetrics.hubDownloadStats = hubSrv.DownloadStats
 
 	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
 		log.Fatalf("load Hub snapshot: %v", err)
@@ -187,7 +193,7 @@ func main() {
 		// (uselessly) aim at across an origin boundary.
 		hubMux := http.NewServeMux()
 		hubMux.Handle("/api-docs/", http.StripPrefix("/api-docs/", apidocs.Handler()))
-		hubMux.Handle("/", withLandingPage(hubSrv, landingpage.ProxyHubHandler()))
+		hubMux.Handle("/", hubSrv)
 
 		hubHTTPServer = &http.Server{
 			Addr:    *hubAddr,

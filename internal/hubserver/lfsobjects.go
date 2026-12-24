@@ -55,7 +55,7 @@ func (s *Server) handleLFSObject(w http.ResponseWriter, r *http.Request, repo au
 		return
 	}
 
-	start, end, hasRange, err := parseLFSRange(r.Header.Get("Range"), size)
+	start, end, hasRange, err := ParseLFSRange(r.Header.Get("Range"), size)
 	if err != nil {
 		w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
 		lfsError(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
@@ -125,12 +125,12 @@ func (t *teeWriter) Write(p []byte) (int, error) {
 	return t.w.Write(p)
 }
 
-// parseLFSRange parses a single-range "bytes=start-end" or open-ended
+// ParseLFSRange parses a single-range "bytes=start-end" or open-ended
 // "bytes=start-" header against total (the file size). Returns
 // hasRange=false for an empty header. A malformed header is ignored (the
 // HTTP spec says to serve the whole representation), while a well-formed
 // but unsatisfiable one is an error the caller turns into a 416.
-func parseLFSRange(header string, total int64) (start, end int64, hasRange bool, err error) {
+func ParseLFSRange(header string, total int64) (start, end int64, hasRange bool, err error) {
 	if header == "" {
 		return 0, 0, false, nil
 	}

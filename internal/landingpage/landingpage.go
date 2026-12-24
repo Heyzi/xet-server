@@ -229,38 +229,3 @@ func ProxyCASHandler(addr, hubAddr string) http.HandlerFunc {
 	}
 	return serveRootOnly(data)
 }
-
-// ProxyHubHandler serves the landing page for cmd/xet-proxyd's Hub-facing
-// port - HubHandler's counterpart for the proxy binary. Same route table
-// as HubHandler (internal/proxyhub embeds a real hubserver.Server too),
-// but every route here can fall back to a live relay-and-cache against
-// the real huggingface.co, and every read falls back to whatever's
-// already cached on any upstream failure.
-func ProxyHubHandler() http.HandlerFunc {
-	data := pageData{
-		Title:    "Xet Proxy Server - Hub API shim",
-		Subtitle: "A caching pull-through proxy for the real huggingface.co Hub API - point HF_ENDPOINT here and the real `hf` CLI works, offline-resilient once something's been fetched once.",
-		Endpoints: []endpoint{
-			{"/api/repos/create", "POST", "Relay repo creation upstream, then mirror it into the local cache"},
-			{"/api/{repo_type}s/{repo_id}/revision/{revision}", "GET", "Serve cached repo info, or fetch-and-cache from upstream"},
-			{"/api/{repo_type}s/{repo_id}/tree/{revision}", "GET", "Serve a cached file listing, or fetch-and-cache from upstream"},
-			{"/api/{repo_type}s/{repo_id}/branch/{branch}", "POST", "Relay branch creation upstream, then mirror it into the local cache"},
-			{"/api/{repo_type}s/{repo_id}/xet-read-token/{revision}", "GET", "Relay for the real CAS endpoint/token (never served from cache alone)"},
-			{"/api/{repo_type}s/{repo_id}/xet-write-token/{revision}", "GET", "Same as above, write-scoped"},
-			{"/api/{repo_type}s/{repo_id}/commit/{revision}", "POST", "Relay a commit upstream, then mirror it into the local cache"},
-			{"/api/{repo_type}s/{repo_id}/preupload/{revision}", "POST", "Always relayed live (upload-mode negotiation)"},
-			{"/{repo_id}.git/info/lfs/objects/batch", "POST", "Relayed live to the real Hub (git-LFS wire protocol, not cached)"},
-			{"/{repo_id}/resolve/{revision}/{filename}", "HEAD", "Serve cached file metadata, or fetch-and-cache from upstream"},
-			{"/api-docs/", "GET", "Interactive Swagger UI - \"Try it out\" calls THIS port, so Hub endpoints are callable here"},
-		},
-		ShowAPIDocsLink: true,
-		QuickStart: `export HF_ENDPOINT="http://<this-host>:<this-port>"
-export HF_TOKEN="anything"   # forwarded upstream unchanged - see README's Authentication section
-
-hf download someuser/some-model --local-dir ./downloaded
-# every repo/file this proxy has served once stays servable even after
-# huggingface.co becomes unreachable - see the main README's
-# "Caching pull-through proxy" section for the full offline-handoff story.`,
-	}
-	return serveRootOnly(data)
-}

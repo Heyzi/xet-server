@@ -347,17 +347,10 @@ directly, with no proxy process running at all (see
 [Offline handoff](#offline-handoff-proving-the-point) below).
 
 ```bash
-# Two ports, same shape as xetd: -addr (CAS-facing), -hub-addr (Hub-facing).
-# Point HF_ENDPOINT at -hub-addr and the real hf CLI works through it
-# end-to-end, same as pointing it at a local xetd.
 ./bin/xet-proxyd -addr :8420 -hub-addr :8421 -data ./xet-proxy-data
-
-export HF_ENDPOINT="http://localhost:8421"
-export HF_TOKEN="anything"   # forwarded upstream unchanged - see below
-hf download someuser/some-model --local-dir ./downloaded
 ```
 
-Or via `make run-proxy` (same as above, with `./xet-proxy-data`).
+`make run-proxy` starts the same listeners.
 
 **Verified end-to-end against the real huggingface.co** (not just this
 project's own local stand-ins): a real `hf download` of a Xet file through
@@ -371,13 +364,50 @@ which is correct for `:8420` but would mangle an explicit host. For a
 custom externally-reachable address, pass `-cas-url http://<host>:<port>`
 explicitly.
 
-Same as `xetd`, opening either port's root path in a browser shows a
-landing page ("Xet Proxy Server" / "Xet Proxy Server - Hub API shim")
-listing that port's endpoints; the CAS-facing port also serves the same
-offline Swagger UI at `/api-docs/` (identical spec - the wire protocol is
-the same one `xetd` implements). Note the CAS-facing port can't answer
-anything about a repo it hasn't seen yet until the Hub-facing port relays
-at least one real Hub call - see the "bootstrap" note below.
+### Browser, HTTP and Git downloads
+
+Open `http://localhost:8421/`, enter `owner/model` or `owner/model@revision`, then
+open a folder or click a file. The home page lists models opened in the
+browser with the same credentials. The CAS port serves API docs at `/api-docs/`.
+
+```bash
+export HF_ENDPOINT=http://localhost:8421
+HF_HUB_DISABLE_XET=1 hf download owner/model --local-dir ./weights
+curl -fL "$HF_ENDPOINT/owner/model/resolve/main/config.json" -o config.json
+git clone "$HF_ENDPOINT/owner/model.git"  # requires git-lfs for LFS files
+```
+
+With `S3_BUCKET` set and caching enabled, clients download model data
+directly from S3 using one-hour signed GET URLs. Clients must reach
+`S3_ENDPOINT` and follow redirects. Use a separate hostname for S3.
+Treat signed URLs as temporary credentials.
+
+- Resolve and Git LFS stream cache misses to S3 without a local payload
+  file. Each process allows eight concurrent Hub and xorb cache fills.
+  Multipart uploads overlap reads and writes with two 8 MiB buffers each.
+  The pool retains up to 16 standard buffers (128 MiB). This excludes xorb
+  data, HTTP buffers and larger parts for known files over 78 GiB, which
+  keep uploads within 10,000 parts. Unknown sizes use up to
+  10,000 fixed parts. The client receives a 307 after the upload completes.
+  S3 serves ranges. Allow for the initial transfer in client timeouts.
+- Each process caches up to 4,096 download index entries and 4,096 local
+  LFS actions. Actions expire after 15 minutes or earlier on eviction.
+  Access denial invalidates the index. Issued S3 URLs remain valid until expiry.
+- Concurrent S3 fills with a known SHA-256 and size share one transfer
+  after separate access checks. The last waiting client to disconnect
+  cancels the shared work.
+- Files with a known SHA-256 share `blob-<sha256>` objects. Multipart files
+  without an upstream digest use a unique `stream-` key. Keep the metadata
+  in `-data/downloads` for offline access. Configure a bucket lifecycle rule
+  to abort incomplete multipart uploads after crashes.
+- Xet reconstruction responses contain signed xorb URLs. Direct xorb
+  GETs redirect to S3. Storage failures do not trigger a proxy byte relay.
+- Git discovery and upload-pack still use the proxy and require the upstream
+  Git server. Git LFS downloads use the basic transfer adapter. Git push
+  is unsupported. With local token authentication, use the token as the
+  Basic password for Git or the browser over HTTPS.
+- Without S3, the proxy serves cached files locally. The explicit
+  `-no-cache` flag bypasses storage and signed S3 downloads.
 
 **Every request that can't be served from cache is relayed live to the
 real huggingface.co** (`-upstream-hub-url`, defaulting to

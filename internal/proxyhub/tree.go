@@ -7,6 +7,7 @@ package proxyhub
 // handleListTree byte-for-byte, since it's the same code.
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -39,7 +40,8 @@ func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request, repoType
 	}
 	s.cacheMisses.Add(1)
 
-	entries, err, shared := s.treeFlight.Do(key, func() ([]hfclient.TreeEntry, error) {
+	entries, err, shared := s.treeFlight.DoContext(r.Context(), key, func(ctx context.Context) ([]hfclient.TreeEntry, error) {
+		r := r.WithContext(ctx)
 		start := time.Now()
 		res, err := s.Hub.ListTree(r.Context(), cred, repoType, repoID, revision)
 		s.observeUpstream("hub_tree", start, err)

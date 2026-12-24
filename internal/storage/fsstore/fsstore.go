@@ -74,6 +74,19 @@ func (s *Store) path(key string) string {
 	return filepath.Join(s.Root, key[:2], key[2:4], key)
 }
 
+// LinkFile publishes a complete immutable file without copying it. The caller
+// can remove the staging name after this returns.
+func (s *Store) LinkFile(key, staged string) error {
+	dst := s.path(key)
+	if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+		return err
+	}
+	if err := os.Link(staged, dst); err != nil && !os.IsExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (s *Store) Has(_ context.Context, key string) (bool, error) {
 	_, err := os.Stat(s.path(key))
 	if err == nil {

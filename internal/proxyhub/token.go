@@ -53,7 +53,8 @@ func (s *Server) handleXetToken(w http.ResponseWriter, r *http.Request, repoType
 		s.cacheMisses.Add(1)
 	}
 
-	tok, err, shared := s.xetTokenFlight.Do(key, func() (*hfclient.XetToken, error) {
+	tok, err, shared := s.xetTokenFlight.DoContext(r.Context(), key, func(ctx context.Context) (*hfclient.XetToken, error) {
+		r := r.WithContext(ctx)
 		return fetchTokenCache(s.NoCache, s.xetTokenCache, s.CacheTTL, key,
 			func() (*hfclient.XetToken, error) {
 				callCtx, cancel := s.callContext(r)

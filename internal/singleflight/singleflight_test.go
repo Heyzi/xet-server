@@ -1,6 +1,7 @@
 package singleflight
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -76,5 +77,50 @@ func TestDoSeparatesDifferentKeysAndPropagatesError(t *testing.T) {
 	})
 	if err != nil || v != 42 || shared {
 		t.Fatalf("got (%d, %v, %v), want (42, nil, false)", v, err, shared)
+	}
+}
+
+func TestOnlyLastCancellationStopsWork(t *testing.T) {
+	var g Group[int]
+	first, stopFirst := context.WithCancel(t.Context())
+	second, stopSecond := context.WithCancel(t.Context())
+	started := make(chan context.Context, 1)
+	returned := make(chan error, 2)
+	run := func(ctx context.Context) {
+		_, err, _ := g.DoContext(ctx, "key", func(shared context.Context) (int, error) {
+			started <- shared
+			<-shared.Done()
+			return 0, shared.Err()
+		})
+		returned <- err
+	}
+	go run(first)
+	work := <-started
+	go run(second)
+	deadline := time.Now().Add(time.Second)
+	for {
+		g.mu.Lock()
+		n := g.m["key"].waiters
+		g.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second waiter missing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stopFirst()
+	if err := <-returned; err != context.Canceled || work.Err() != nil {
+		t.Fatalf("first: %v shared: %v", err, work.Err())
+	}
+	stopSecond()
+	if err := <-returned; err != context.Canceled {
+		t.Fatal(err)
+	}
+	select {
+	case <-work.Done():
+	case <-time.After(time.Second):
+		t.Fatal("orphaned fetch")
 	}
 }

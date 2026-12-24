@@ -92,12 +92,15 @@ var copyBufPool = sync.Pool{
 
 // CacheStats holds lock-free snapshot counters for proxycas cache behavior.
 type CacheStats struct {
-	XorbHits           uint64
-	XorbMisses         uint64
-	ReconHits          uint64
-	ReconMisses        uint64
-	ReconLiveFallbacks uint64
-	SingleflightShared uint64
+	XorbHits             uint64
+	XorbMisses           uint64
+	XorbServesStream     uint64
+	XorbServesPresign    uint64
+	XorbServesPresignErr uint64
+	ReconHits            uint64
+	ReconMisses          uint64
+	ReconLiveFallbacks   uint64
+	SingleflightShared   uint64
 }
 
 // xorbPrefix/chunkDedupPrefix match casserver's own (unexported)
@@ -112,6 +115,7 @@ const (
 // Server wraps an embedded *casserver.Server, filling it from upstream
 // on demand. See the package doc comment for the overall design.
 type Server struct {
+	presigner storage.URLPresigner
 	// Embedded is the real serving engine - exported so a caller (e.g.
 	// cmd/xet-proxyd) can call its own Snapshot/LoadSnapshot directly;
 	// this package never needs its own snapshot format, since it has no
@@ -143,20 +147,25 @@ type Server struct {
 	xorbFlight  singleflight.Group[struct{}]
 	reconFlight singleflight.Group[bool]
 
-	xorbHits           atomic.Uint64
-	xorbMisses         atomic.Uint64
-	reconHits          atomic.Uint64
-	reconMisses        atomic.Uint64
-	reconLiveFallbacks atomic.Uint64
-	singleflightShared atomic.Uint64
+	xorbHits             atomic.Uint64
+	xorbMisses           atomic.Uint64
+	xorbServesStream     atomic.Uint64
+	xorbServesPresign    atomic.Uint64
+	xorbServesPresignErr atomic.Uint64
+	reconHits            atomic.Uint64
+	reconMisses          atomic.Uint64
+	reconLiveFallbacks   atomic.Uint64
+	singleflightShared   atomic.Uint64
 }
 
 // New creates a Server backed by xorbs for the embedded casserver.Server's
 // local storage.
 func New(xorbs storage.Store) *Server {
+	presigner, _ := xorbs.(storage.URLPresigner)
 	s := &Server{
-		Embedded: casserver.New(xorbs),
-		mux:      http.NewServeMux(),
+		presigner: presigner,
+		Embedded:  casserver.New(xorbs),
+		mux:       http.NewServeMux(),
 	}
 	var noAuth auth.Authenticator = auth.NoAuth{}
 	s.authenticator.Store(&noAuth)
@@ -167,12 +176,15 @@ func New(xorbs storage.Store) *Server {
 // Stats returns a point-in-time snapshot of cache and coalescing counters.
 func (s *Server) Stats() CacheStats {
 	return CacheStats{
-		XorbHits:           s.xorbHits.Load(),
-		XorbMisses:         s.xorbMisses.Load(),
-		ReconHits:          s.reconHits.Load(),
-		ReconMisses:        s.reconMisses.Load(),
-		ReconLiveFallbacks: s.reconLiveFallbacks.Load(),
-		SingleflightShared: s.singleflightShared.Load(),
+		XorbHits:             s.xorbHits.Load(),
+		XorbMisses:           s.xorbMisses.Load(),
+		XorbServesStream:     s.xorbServesStream.Load(),
+		XorbServesPresign:    s.xorbServesPresign.Load(),
+		XorbServesPresignErr: s.xorbServesPresignErr.Load(),
+		ReconHits:            s.reconHits.Load(),
+		ReconMisses:          s.reconMisses.Load(),
+		ReconLiveFallbacks:   s.reconLiveFallbacks.Load(),
+		SingleflightShared:   s.singleflightShared.Load(),
 	}
 }
 
@@ -482,6 +494,20 @@ func (s *Server) handleFetchXorb(w http.ResponseWriter, r *http.Request) {
 		writeFetchError(w, r, "fetch xorb", err)
 		return
 	}
+	if s.presigner != nil {
+		location, err := s.presigner.PresignGet(r.Context(), hash.Hex(), 3600)
+		if err != nil {
+			s.xorbServesPresignErr.Add(1)
+			httpError(w, "cannot sign xorb", 502)
+			return
+		}
+		s.xorbServesPresign.Add(1)
+		w.Header().Set("Location", location)
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+		return
+	}
+	s.xorbServesStream.Add(1)
 	s.Embedded.ServeHTTP(w, r)
 }
 
@@ -658,7 +684,8 @@ func (s *Server) ensureXorbCached(r *http.Request, hash merklehash.Hash) error {
 	if err != nil {
 		return err
 	}
-	_, err, shared := s.xorbFlight.Do(hash.Hex(), func() (struct{}, error) {
+	_, err, shared := s.xorbFlight.DoContext(r.Context(), hash.Hex(), func(ctx context.Context) (struct{}, error) {
+		r := r.WithContext(ctx)
 		if s.Embedded.HasXorbFooter(hash) && !s.VerifyXorbBytesOnHit {
 			return struct{}{}, nil
 		}
@@ -671,6 +698,11 @@ func (s *Server) ensureXorbCached(r *http.Request, hash merklehash.Hash) error {
 }
 
 func (s *Server) fetchAndIngestXorb(r *http.Request, cas *hfclient.CASClient, hash merklehash.Hash) error {
+	release, err := storage.AcquireTransfer(r.Context())
+	if err != nil {
+		return err
+	}
+	defer release()
 	start := time.Now()
 	resp, err := s.fetchCASWithHeal(r, func(cred auth.CredentialHelper) (*http.Response, error) {
 		return cas.FetchXorb(r.Context(), cred, xorbPrefix, hash.Hex(), "")
@@ -684,10 +716,32 @@ func (s *Server) fetchAndIngestXorb(r *http.Request, cas *hfclient.CASClient, ha
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return &upstreamStatusError{Status: resp.StatusCode, Body: string(body)}
 	}
+	if s.presigner != nil {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxXorbBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(data) > maxXorbBytes {
+			return errors.New("xorb exceeds size limit")
+		}
+		return s.ingestBytes(r.Context(), hash, data)
+	}
 	if _, err := s.Embedded.IngestXorb(r.Context(), hash, resp.Body); err != nil {
 		return fmt.Errorf("ingest xorb %s: %w", hash.Hex(), err)
 	}
 	return nil
+}
+
+func (s *Server) ingestBytes(ctx context.Context, hash merklehash.Hash, data []byte) error {
+	footer, actual, err := xorbformat.DeriveFooter(bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	if actual != hash {
+		return casserver.ErrXorbHashMismatch
+	}
+	_, err = s.Embedded.IngestXorbPrepared(ctx, hash, footer, bytes.NewReader(data), int64(len(data)))
+	return err
 }
 
 // errPartialXorbCoverage reports that a reconstruction's fetch_info
@@ -755,20 +809,18 @@ func (s *Server) cacheXorbFromFetchInfo(r *http.Request, hash merklehash.Hash, i
 	ordered := append([]reconwire.FetchInfoEntry(nil), infos...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].URLRange.Start < ordered[j].URLRange.Start })
 
+	release, err := storage.AcquireTransfer(r.Context())
+	if err != nil {
+		return err
+	}
+	defer release()
 	parts, err := s.fetchPresignedRanges(r.Context(), cas, hash.Hex(), ordered)
 	if err != nil {
 		return err
 	}
-	var total int
-	for _, p := range parts {
-		total += len(p)
-	}
-	buf := make([]byte, 0, total)
-	for _, p := range parts {
-		buf = append(buf, p...)
-	}
-
-	if _, err := s.Embedded.IngestXorb(r.Context(), hash, bytes.NewReader(buf)); err != nil {
+	// Range slices share one allocation in wire order.
+	buf := parts[0][:cap(parts[0])]
+	if err := s.ingestBytes(r.Context(), hash, buf); err != nil {
 		// A hash mismatch here means the cited ranges started at chunk 0
 		// but still stopped short of the xorb's end - a partial slice
 		// that merely looked complete to the structural check above.
@@ -790,6 +842,21 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 	if len(entries) == 0 {
 		return parts, nil
 	}
+	var total int64
+	for _, info := range entries {
+		r := info.URLRange
+		if r.Start < 0 || r.End < r.Start || r.End-r.Start >= maxXorbBytes-total {
+			return nil, errPartialXorbCoverage
+		}
+		total += r.End - r.Start + 1
+	}
+	buf := make([]byte, total)
+	for i, info := range entries {
+		n := info.URLRange.End - info.URLRange.Start + 1
+		parts[i], buf = buf[:n], buf[n:]
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	workers := maxPresignedConcurrency
 	if len(entries) < workers {
 		workers = len(entries)
@@ -807,12 +874,17 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 			resp.Body.Close()
 			return &upstreamStatusError{Status: resp.StatusCode, Body: string(body)}
 		}
-		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if readErr != nil {
-			return fmt.Errorf("read xorb %s presigned range %s: %w", xorbHex, rangeHeader, readErr)
+		defer resp.Body.Close()
+		if resp.ContentLength >= 0 && resp.ContentLength != int64(len(parts[idx])) {
+			return errPartialXorbCoverage
 		}
-		parts[idx] = body
+		if _, err := io.ReadFull(resp.Body, parts[idx]); err != nil {
+			return fmt.Errorf("read xorb %s presigned range %s: %w", xorbHex, rangeHeader, err)
+		}
+		var extra [1]byte
+		if n, err := io.ReadFull(resp.Body, extra[:]); n != 0 || err != io.EOF {
+			return errPartialXorbCoverage
+		}
 		return nil
 	}
 	if workers == 1 {
@@ -821,8 +893,6 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 		}
 		return parts, nil
 	}
-	fetchCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	jobs := make(chan int, len(entries))
 	for i := range entries {
 		jobs <- i
@@ -836,7 +906,7 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				if fetchCtx.Err() != nil {
+				if ctx.Err() != nil {
 					return
 				}
 				if err := fetchOne(idx, entries[idx]); err != nil {
@@ -853,7 +923,7 @@ func (s *Server) fetchPresignedRanges(ctx context.Context, cas *hfclient.CASClie
 	if firstErr != nil {
 		return nil, firstErr
 	}
-	return parts, nil
+	return parts, ctx.Err()
 }
 
 // cachePartialGroup caches one contiguous chunk group that a file's
@@ -888,11 +958,16 @@ func (s *Server) cachePartialGroup(r *http.Request, xorbHash merklehash.Hash, xo
 		return merklehash.Hash{}, 0, 0, err
 	}
 
+	release, err := storage.AcquireTransfer(r.Context())
+	if err != nil {
+		return merklehash.Hash{}, 0, 0, err
+	}
+	defer release()
 	parts, err := s.fetchPresignedRanges(r.Context(), cas, xorbHex, group)
 	if err != nil {
 		return merklehash.Hash{}, 0, 0, err
 	}
-	chunks := make(map[uint32][]byte, groupEnd-groupStart)
+	chunks := make(map[uint32][]byte)
 	for gi, info := range group {
 		body := parts[gi]
 		rangeHeader := fmt.Sprintf("bytes=%d-%d", info.URLRange.Start, info.URLRange.End)
@@ -930,10 +1005,19 @@ func (s *Server) cachePartialGroup(r *http.Request, xorbHash merklehash.Hash, xo
 		total += len(chunks[idx])
 	}
 
-	data := make([]byte, 0, total)
+	data := parts[0][:cap(parts[0])]
+	offset := 0
 	for idx := groupStart; idx < groupEnd; idx++ {
-		data = append(data, chunks[idx]...)
+		if offset >= len(data) || &data[offset] != &chunks[idx][0] {
+			data = make([]byte, 0, total)
+			for i := groupStart; i < groupEnd; i++ {
+				data = append(data, chunks[i]...)
+			}
+			break
+		}
+		offset += len(chunks[idx])
 	}
+	data = data[:total]
 	footer, syntheticHash, err := xorbformat.DeriveFooter(bytes.NewReader(data))
 	if err != nil {
 		return merklehash.Hash{}, 0, 0, fmt.Errorf("derive partial xorb %s footer: %w", xorbHex, err)
@@ -1148,6 +1232,10 @@ func (s *Server) handleReconstructionCommon(w http.ResponseWriter, r *http.Reque
 
 	found, err := s.ensureFileReconCached(r, fileID)
 	if err != nil {
+		if s.presigner != nil {
+			writeFetchError(w, r, "cache reconstruction", err)
+			return
+		}
 		s.reconLiveFallbacks.Add(1)
 		// The client only needs upstream's reconstruction response and the
 		// presigned URLs inside it - it fetches xorb bodies straight from
@@ -1224,7 +1312,8 @@ func (s *Server) ensureFileReconCached(r *http.Request, fileID merklehash.Hash) 
 	}
 	s.reconMisses.Add(1)
 
-	found, err, shared := s.reconFlight.Do(fileID.Hex(), func() (bool, error) {
+	found, err, shared := s.reconFlight.DoContext(r.Context(), fileID.Hex(), func(ctx context.Context) (bool, error) {
+		r := r.WithContext(ctx)
 		if s.Embedded.HasFileRecon(fileID) {
 			return true, nil
 		}

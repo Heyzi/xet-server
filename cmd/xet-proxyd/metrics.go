@@ -95,8 +95,9 @@ type metricsState struct {
 	cas *portMetrics
 	hub *portMetrics
 
-	casStats func() proxycas.CacheStats
-	hubStats func() proxyhub.CacheStats
+	casStats         func() proxycas.CacheStats
+	hubStats         func() proxyhub.CacheStats
+	hubDownloadStats func() proxyhub.DownloadStats
 
 	upstreamMu  sync.RWMutex
 	upstreamOps map[string]*opMetrics
@@ -325,6 +326,10 @@ func metricsHandler() http.HandlerFunc {
 			fmt.Fprintf(&b, "xet_proxy_cache_misses_total{layer=\"cas_recon\"} %d\n", cs.ReconMisses)
 			fmt.Fprintf(&b, "# HELP xet_proxy_cache_live_fallbacks_total Total reconstruction live-relay fallbacks.\n# TYPE xet_proxy_cache_live_fallbacks_total counter\n")
 			fmt.Fprintf(&b, "xet_proxy_cache_live_fallbacks_total{layer=\"cas_recon\"} %d\n", cs.ReconLiveFallbacks)
+			fmt.Fprintf(&b, "# HELP xet_proxy_cas_xorb_serves_total Total xorb fetches served by delivery mode.\n# TYPE xet_proxy_cas_xorb_serves_total counter\n")
+			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"stream\"} %d\n", cs.XorbServesStream)
+			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"presign\"} %d\n", cs.XorbServesPresign)
+			fmt.Fprintf(&b, "xet_proxy_cas_xorb_serves_total{mode=\"presign_error\"} %d\n", cs.XorbServesPresignErr)
 			fmt.Fprintf(&b, "# HELP xet_proxy_singleflight_shared_total Total duplicate in-flight requests coalesced.\n# TYPE xet_proxy_singleflight_shared_total counter\n")
 			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"cas\"} %d\n", cs.SingleflightShared)
 		}
@@ -335,6 +340,9 @@ func metricsHandler() http.HandlerFunc {
 			fmt.Fprintf(&b, "# HELP xet_proxy_cache_stale_fallbacks_total Total stale-cache fallbacks on upstream error.\n# TYPE xet_proxy_cache_stale_fallbacks_total counter\n")
 			fmt.Fprintf(&b, "xet_proxy_cache_stale_fallbacks_total{layer=\"hub\"} %d\n", hs.StaleFallbacks)
 			fmt.Fprintf(&b, "xet_proxy_singleflight_shared_total{layer=\"hub\"} %d\n", hs.SingleflightShared)
+		}
+		if proxyMetrics.hubDownloadStats != nil {
+			writeDownloadMetrics(&b, proxyMetrics.hubDownloadStats())
 		}
 
 		// Upstream calls
@@ -399,6 +407,72 @@ func metricsHandler() http.HandlerFunc {
 
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write(b.Bytes())
+	}
+}
+
+func writeDownloadMetrics(b *bytes.Buffer, ds proxyhub.DownloadStats) {
+	fmt.Fprintf(b, "# HELP xet_proxy_download_requests_total Total file download requests by source, delivery mode, and cache outcome.\n# TYPE xet_proxy_download_requests_total counter\n")
+	for src, srcLabel := range proxyhub.DownloadSourceLabels {
+		for mode, modeLabel := range proxyhub.DownloadModeLabels {
+			for out, outLabel := range proxyhub.DownloadOutcomeLabels {
+				if v := ds.Requests[src][mode][out]; v > 0 {
+					fmt.Fprintf(b, "xet_proxy_download_requests_total{source=%q,mode=%q,outcome=%q} %d\n", srcLabel, modeLabel, outLabel, v)
+				}
+			}
+		}
+	}
+	fmt.Fprintf(b, "# HELP xet_proxy_download_range_requests_total Total download requests carrying an HTTP Range header.\n# TYPE xet_proxy_download_range_requests_total counter\n")
+	for src, srcLabel := range proxyhub.DownloadSourceLabels {
+		for mode, modeLabel := range proxyhub.DownloadModeLabels {
+			if v := ds.RangeRequests[src][mode]; v > 0 {
+				fmt.Fprintf(b, "xet_proxy_download_range_requests_total{source=%q,mode=%q} %d\n", srcLabel, modeLabel, v)
+			}
+		}
+	}
+	fmt.Fprintf(b, "# HELP xet_proxy_download_bytes_total Total download bytes by direction.\n# TYPE xet_proxy_download_bytes_total counter\n")
+	fmt.Fprintf(b, "xet_proxy_download_bytes_total{direction=\"cache_read\"} %d\n", ds.BytesCacheRead)
+	fmt.Fprintf(b, "xet_proxy_download_bytes_total{direction=\"upstream_cached\"} %d\n", ds.BytesUpstreamCached)
+	fmt.Fprintf(b, "xet_proxy_download_bytes_total{direction=\"upstream_passthrough\"} %d\n", ds.BytesUpstreamPassthrough)
+	fmt.Fprintf(b, "xet_proxy_download_bytes_total{direction=\"presign_logical\"} %d\n", ds.BytesPresignLogical)
+
+	fmt.Fprintf(b, "# HELP xet_proxy_download_save_total Total downloaded object persistence outcomes.\n# TYPE xet_proxy_download_save_total counter\n")
+	for i, label := range proxyhub.SaveResultLabels {
+		if v := ds.Saves[i]; v > 0 {
+			fmt.Fprintf(b, "xet_proxy_download_save_total{result=%q} %d\n", label, v)
+		}
+	}
+
+	fmt.Fprintf(b, "# HELP xet_proxy_download_invalidations_total Total cached download index entries removed on upstream auth/not-found responses.\n# TYPE xet_proxy_download_invalidations_total counter\n")
+	for src, srcLabel := range proxyhub.DownloadSourceLabels {
+		if v := ds.Invalidations[src]; v > 0 {
+			fmt.Fprintf(b, "xet_proxy_download_invalidations_total{source=%q} %d\n", srcLabel, v)
+		}
+	}
+	if v := ds.Invalidations[len(proxyhub.DownloadSourceLabels)]; v > 0 {
+		fmt.Fprintf(b, "xet_proxy_download_invalidations_total{source=\"lfs_batch\"} %d\n", v)
+	}
+
+	fmt.Fprintf(b, "# HELP xet_proxy_git_requests_total Total Git/LFS HTTP requests handled by kind and outcome.\n# TYPE xet_proxy_git_requests_total counter\n")
+	for k, kindLabel := range proxyhub.GitKindLabels {
+		for o, outLabel := range proxyhub.GitOutcomeLabels {
+			if v := ds.GitRequests[k][o]; v > 0 {
+				fmt.Fprintf(b, "xet_proxy_git_requests_total{kind=%q,outcome=%q} %d\n", kindLabel, outLabel, v)
+			}
+		}
+	}
+
+	fmt.Fprintf(b, "# HELP xet_proxy_lfs_batch_objects_total Total objects in LFS download batch responses by action.\n# TYPE xet_proxy_lfs_batch_objects_total counter\n")
+	for i, label := range proxyhub.LFSBatchActionLabels {
+		if v := ds.LFSBatchActions[i]; v > 0 {
+			fmt.Fprintf(b, "xet_proxy_lfs_batch_objects_total{action=%q} %d\n", label, v)
+		}
+	}
+
+	fmt.Fprintf(b, "# HELP xet_proxy_explorer_requests_total Total web file explorer requests by tree cache outcome.\n# TYPE xet_proxy_explorer_requests_total counter\n")
+	for i, label := range proxyhub.ExplorerOutcomeLabels {
+		if v := ds.Explorer[i]; v > 0 {
+			fmt.Fprintf(b, "xet_proxy_explorer_requests_total{outcome=%q} %d\n", label, v)
+		}
 	}
 }
 

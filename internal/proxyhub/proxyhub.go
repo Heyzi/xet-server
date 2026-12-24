@@ -77,6 +77,9 @@ type CacheStats struct {
 // Server wraps an embedded *hubserver.Server, filling it from upstream
 // on demand. See the package doc comment for the overall design.
 type Server struct {
+	downloads *downloadCache
+	dlMetrics downloadMetrics
+
 	// Hub is the upstream client for the real Hub API.
 	Hub *hfclient.Client
 
@@ -245,19 +248,15 @@ func (s *Server) callContext(r *http.Request) (context.Context, context.CancelFu
 // "unknown" rather than fabricate an answer.
 func (s *Server) XetHashForSHA256(string) (merklehash.Hash, bool) { return merklehash.Hash{}, false }
 
-// ReconstructFile completes casInfo for hubserver's git-lfs download
-// bridge, which needs a CAS that can assemble a file from xorbs. This
-// proxy holds no xorbs of its own (its CAS side is a pass-through cache,
-// see internal/proxycas), so the bridge is not available through it:
-// point git-lfs at a real xetd instead.
+// LFS uses the upstream batch API, not the embedded Hub's CAS bridge.
 func (s *Server) ReconstructFile(context.Context, merklehash.Hash, int64, int64, io.Writer) error {
-	return errors.New("proxyhub: git-lfs downloads are not served through the proxy; use a xetd instance")
+	return errors.New("proxyhub: embedded CAS reconstruction unavailable")
 }
 
 // MissingXorbs completes casInfo alongside ReconstructFile; the proxy
 // holds no xorbs, so the answer is the same "not served here".
 func (s *Server) MissingXorbs(context.Context, merklehash.Hash) ([]merklehash.Hash, error) {
-	return nil, errors.New("proxyhub: git-lfs downloads are not served through the proxy; use a xetd instance")
+	return nil, errors.New("proxyhub: embedded CAS reconstruction unavailable")
 }
 
 // FileSize implements the other half of casInfo - answering, for a
@@ -336,9 +335,18 @@ func (s *Server) rateLimiterSnapshot() *ratelimit.Limiter {
 // scope, writing a 401/403 and returning false if the request should
 // not proceed to any upstream fetch/ingest.
 func (s *Server) requireScope(w http.ResponseWriter, r *http.Request, scope auth.Scope) bool {
-	principal, err := s.authenticatorSnapshot().Authenticate(r)
+	a := s.authenticatorSnapshot()
+	if _, ok := a.(*auth.StaticTokenAuth); ok {
+		// Git and browsers answer a Basic challenge with the token as password.
+		if _, password, basic := r.BasicAuth(); basic {
+			r = r.Clone(r.Context())
+			r.Header.Set("Authorization", "Bearer "+password)
+		}
+	}
+	principal, err := a.Authenticate(r)
 	if err != nil {
 		if errors.Is(err, auth.ErrUnauthenticated) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="Xet proxy"`)
 			httpErrorJSON(w, "unauthenticated: "+err.Error(), http.StatusUnauthorized)
 		} else {
 			httpErrorJSON(w, "authentication failed: "+err.Error(), http.StatusForbidden)
@@ -367,6 +375,10 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, scope auth.Scope) 
 	if !s.requireScope(w, r, scope) {
 		return false
 	}
+	return s.allowRequest(w, r)
+}
+
+func (s *Server) allowRequest(w http.ResponseWriter, r *http.Request) bool {
 	limiter := s.rateLimiterSnapshot()
 	if limiter == nil {
 		return true
@@ -383,6 +395,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.mux.Serve
 
 func (s *Server) routes() {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.explorer)
+	mux.HandleFunc("GET /_lfs/{oid}", s.lfsObject)
 	mux.Handle("GET /api/{rest...}", http.HandlerFunc(s.handleAPIGet))
 	mux.Handle("POST /api/{rest...}", http.HandlerFunc(s.handleAPIPost))
 	mux.Handle("/{rest...}", http.HandlerFunc(s.handleResolveDispatch))
@@ -476,19 +490,8 @@ func (s *Server) handleAPIPost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleResolveDispatch handles GET/HEAD resolve requests (three URL
-// shapes: bare owner/name for models, "datasets/owner/name" for datasets,
-// "spaces/owner/name" for spaces - see hubserver.parseResolvePath's doc
-// comment on why parse-from-the-right handles all three plus any future
-// repo-type prefix a real Hub URL adds) and relays every other Git LFS
-// path (batch, objects) live to the real Hub: this proxy implements the
-// Xet protocol, not LFS, so it must pass those through transparently
-// rather than 404 them (a real `hf upload` of a small file hits the
-// batch endpoint immediately, and the client's own reconstruction of an
-// LFS-backed file may follow /{repo}.git/objects/ links).
 func (s *Server) handleResolveDispatch(w http.ResponseWriter, r *http.Request) {
-	if strings.Contains(r.URL.Path, ".git/info/lfs") || strings.Contains(r.URL.Path, ".git/objects") {
-		s.relayHubLive(w, r)
+	if s.gitRequest(w, r) {
 		return
 	}
 	repoType, repoID, revision, filename, ok := parseResolvePath(r.PathValue("rest"))
@@ -499,7 +502,14 @@ func (s *Server) handleResolveDispatch(w http.ResponseWriter, r *http.Request) {
 	if !s.gate(w, r, auth.ScopeRead) {
 		return
 	}
-	s.handleResolve(w, r, repoType, repoID, revision, filename)
+	switch r.Method {
+	case http.MethodGet:
+		s.downloadWithSource(w, r, nil, DownloadSourceResolveGet)
+	case http.MethodHead:
+		s.handleResolve(w, r, repoType, repoID, revision, filename)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
 }
 
 // parseResolvePath finds the "/resolve/" marker in rest and returns the

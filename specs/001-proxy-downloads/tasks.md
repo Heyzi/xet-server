@@ -1,0 +1,8 @@
+- [x] T001 Implement streaming and range reads in internal/proxyhub/download.go.
+- [x] T002 Route Smart HTTP and LFS in internal/proxyhub/git.go.
+- [x] T003 Add the Hub file explorer in internal/proxyhub.
+- [x] T004 Validate clients and update README.md.
+- [x] T005 Require presigned S3 downloads and test no body relay.
+- [x] T006 Fix cancellation, index invalidation and TTL.
+- [x] T007 Coalesce digest fills and bound transfer memory.
+- [x] T008 Simplify LFS and cache handling, then stress test.

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{{if .Repo}}{{.Repo}}{{else}}Models{{end}}</title>
+<style>
+body{max-width:48rem;margin:2rem auto;padding:0 1rem;font:16px/1.5 system-ui}
+form,a{display:flex;gap:.75rem}form{margin-bottom:1rem}
+input,button{font:inherit;padding:.35rem .6rem}input{flex:1;min-width:0}
+a{padding:.35rem 0;text-decoration:none;color:#1659ae;overflow-wrap:anywhere}
+a:hover{text-decoration:underline}small{margin-left:auto;color:#666;white-space:nowrap}
+</style>
+<form><input aria-label="Model and revision" placeholder="owner/model@revision" name="repo" value="{{.Repo}}{{if ne .Rev "main"}}@{{.Rev}}{{end}}" required><button>Open</button></form>
+{{if .Repo}}<a href="{{.Parent}}" aria-label="Parent folder">../{{if .Dir}} &nbsp; {{.Dir}}/{{end}}</a>{{end}}
+{{range .Rows}}<a href="{{.Link}}" {{if not .Folder}}download{{end}}>{{.Name}}{{if .Folder}}/{{else}}<small>{{.Size}}</small>{{end}}</a>
+{{else}}{{if .Repo}}Empty folder{{end}}{{end}}</html>

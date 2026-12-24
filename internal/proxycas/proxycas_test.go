@@ -24,6 +24,7 @@ import (
 	"github.com/guilt/xet-server/internal/merklehash"
 	"github.com/guilt/xet-server/internal/reconwire"
 	"github.com/guilt/xet-server/internal/storage/fsstore"
+	"github.com/guilt/xet-server/internal/storage/s3store"
 	"github.com/guilt/xet-server/internal/xorbformat"
 )
 
@@ -809,5 +810,32 @@ func TestReconstruction_Upstream401RelayedWhenNoRefresherWired(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("status = %d, want 401 relayed unchanged when no refresher is wired", resp.StatusCode)
+	}
+}
+
+func TestDirectXorbPresigned(t *testing.T) {
+	blob, hash := buildFooterlessXorb(t, [][]byte{[]byte("weights")})
+	bucket := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "HEAD":
+			w.WriteHeader(404)
+		case "PUT":
+			w.WriteHeader(200)
+		default:
+			t.Errorf("proxy read xorb from S3: %s", r.Method)
+		}
+	}))
+	defer bucket.Close()
+	s := New(s3store.New(bucket.URL, "bucket", "cache/", "id", "key", "region"))
+	if _, err := s.Embedded.IngestXorb(t.Context(), hash, bytes.NewReader(blob)); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/v1/xorbs/default/"+hash.Hex(), nil)
+	r.Header.Set("Range", "bytes=1-4")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	loc := w.Header().Get("Location")
+	if w.Code != 307 || w.Body.Len() != 0 || !strings.HasPrefix(loc, bucket.URL+"/bucket/cache/"+hash.Hex()+"?") || !strings.Contains(loc, "X-Amz-Signature=") {
+		t.Fatalf("xorb %d %v %q", w.Code, w.Header(), w.Body.String())
 	}
 }

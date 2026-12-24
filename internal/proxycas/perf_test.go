@@ -133,3 +133,18 @@ func TestFetchPresignedRangesRunsConcurrently(t *testing.T) {
 		t.Fatalf("expected concurrent presigned downloads (maxInFlight >= 2), got %d", got)
 	}
 }
+
+func TestPresignedRangeLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		w.Write([]byte("abcd"))
+	}))
+	defer server.Close()
+	s := New(nil)
+	for _, end := range []int64{-1, 2, 4, maxXorbBytes} {
+		entries := []reconwire.FetchInfoEntry{{URL: server.URL, URLRange: reconwire.ByteRange{Start: 0, End: end}}}
+		if _, err := s.fetchPresignedRanges(t.Context(), hfclient.NewCASClient(server.URL), "hash", entries); err == nil {
+			t.Errorf("accepted end %d", end)
+		}
+	}
+}
