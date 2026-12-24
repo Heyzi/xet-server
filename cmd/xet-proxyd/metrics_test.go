@@ -37,7 +37,9 @@ func TestMetricsHandlerAndInstrumentation(t *testing.T) {
 	}))
 	srvErrH.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/fail", nil))
 
-	proxyMetrics.catalogStats = func() catalogMetrics { return catalogMetrics{CachedModels: 2, CachedFiles: 7, CachedXorbs: 3, CachedBytes: 4096, IndexedModels: 5, IndexedFiles: 20, IndexedBytes: 99999} }
+	proxyMetrics.catalogStats = func() catalogMetrics {
+		return catalogMetrics{CachedModels: 2, CachedFiles: 7, CachedXorbs: 3, CachedBytes: 4096, IndexedModels: 5, IndexedFiles: 20, IndexedBytes: 99999}
+	}
 	proxyMetrics.recordSnapshot("proxycas", "ok", 1024, 150*time.Millisecond)
 	proxyMetrics.recordSnapshot("proxycas", "skipped", 1024, 5*time.Millisecond)
 
