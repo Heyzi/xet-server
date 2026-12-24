@@ -1,91 +1,338 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{{if .Repo}}{{.Repo}}{{else}}Models{{end}}</title>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>{{if .Error}}Couldn’t open model · Model browser{{else if .Repo}}{{.Title}} · Model browser{{else}}Models · Model browser{{end}}</title>
 <style>
-*{box-sizing:border-box}
-body{margin:0;background:#fff;color:#111827;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-.wrap{max-width:54rem;margin:0 auto;padding:1.75rem 1rem 3rem}
-.topbar{display:flex;align-items:baseline;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding-bottom:.9rem;margin-bottom:1.1rem;border-bottom:1px solid #e5e7eb}
-.brand{display:flex;align-items:center;gap:.5rem;font-size:1.1rem;font-weight:700;letter-spacing:-.01em;color:#111827;text-decoration:none}
-.dot{width:.6rem;height:.6rem;border-radius:999px;background:#ffd21e;display:inline-block}
-.summary{font-size:.82rem;color:#6b7280;background:#f9fafb;border:1px solid #e5e7eb;border-radius:999px;padding:.15rem .65rem;font-variant-numeric:tabular-nums}
-form{display:flex;gap:.5rem;margin-bottom:.75rem}
-input{flex:1;min-width:0;font:inherit;padding:.42rem .7rem;border:1px solid #d1d5db;border-radius:8px;background:#fff;color:#111827}
-input:focus{outline:none;border-color:#ffd21e;box-shadow:0 0 0 2px rgba(255,210,30,.28)}
-button{font:inherit;font-weight:500;padding:.42rem .85rem;border:1px solid #d1d5db;border-radius:8px;background:#f9fafb;color:#111827;cursor:pointer}
-button:hover{background:#f3f4f6}
-button.primary{background:#111827;color:#fff;border-color:#111827}
-button.primary:hover{background:#1f2937}
-.toolbar{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;margin:.6rem 0 .5rem}
-.toolbar form{flex:1;min-width:14rem;margin:0}
-.sort{display:flex;gap:.25rem;font-size:.8rem;background:#f3f4f6;padding:2px;border-radius:8px}
-.sort a{padding:.22rem .55rem;border-radius:6px;color:#4b5563;text-decoration:none}
-.sort a:hover{color:#111827}
-.sort a.active{background:#fff;color:#111827;font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.06)}
-.card{border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;background:#fff}
-table{width:100%;border-collapse:collapse}
-th,td{padding:.55rem .8rem;text-align:left;border-bottom:1px solid #f3f4f6}
-tbody tr:last-child td{border-bottom:none}
-tbody tr:hover{background:#f9fafb}
-th{font-size:.75rem;font-weight:600;text-transform:uppercase;letter-spacing:.03em;color:#6b7280;background:#f9fafb;border-bottom:1px solid #e5e7eb}
-td.num,th.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;color:#4b5563}
-td a{color:#111827;font-weight:500;text-decoration:none;overflow-wrap:anywhere}
-td a:hover{color:#d97706;text-decoration:underline}
-.rev{display:inline-block;font:12px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#4b5563;background:#f3f4f6;border-radius:5px;padding:.1rem .4rem}
-.row{display:flex;align-items:center;gap:.75rem;padding:.5rem .8rem;border-bottom:1px solid #f3f4f6;color:#111827;text-decoration:none;overflow-wrap:anywhere}
-.row:last-child{border-bottom:none}
-.row:hover{background:#f9fafb}
-.row small{margin-left:auto;color:#6b7280;white-space:nowrap;font-variant-numeric:tabular-nums}
-.clear{align-self:center;font-size:.82rem;color:#6b7280;text-decoration:none;padding:0 .25rem}
-.clear:hover{color:#111827}
-.empty{margin:0;padding:1.5rem 1rem;text-align:center;color:#6b7280;font-size:.9rem}
+:root{--ink:#101828;--ink-2:#344054;--muted:#667085;--line:#e4e7ec;--line-2:#f2f4f7;--bg:#f5f6f8;--surface:#fff;--focus:#f59e0b}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+a{color:inherit}
+button,input{font:inherit}
+svg{display:block}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+input:focus-visible{outline:none}
+.container{width:100%;max-width:820px;margin:0 auto;padding:0 20px}
+.site-header{background:var(--surface);border-bottom:1px solid var(--line)}
+.header-inner{display:flex;align-items:center;gap:16px;min-height:48px}
+.brand{display:inline-flex;align-items:center;flex:none;gap:8px;color:var(--ink);font-size:.88rem;font-weight:650;letter-spacing:-.01em;text-decoration:none}
+.brand-mark{display:grid;place-items:center;width:26px;height:26px;border-radius:7px;background:#ffd43b;color:var(--ink)}
+.brand-mark svg{width:15px;height:15px}
+.brand:hover .brand-mark{background:#ffca1a}
+.lookup{display:flex;flex:0 1 390px;gap:5px;min-width:0;margin-left:auto}
+.lookup input{flex:1;min-width:0}
+main{padding-top:12px;padding-bottom:28px}
+input[type=text],input[type=search]{width:100%;height:32px;min-height:32px;padding:0 9px;border:1px solid #d0d5dd;border-radius:7px;background:var(--surface);color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums;transition:border-color .15s,box-shadow .15s;-webkit-appearance:none;appearance:none}
+input::placeholder{color:var(--muted);opacity:1}
+input:hover{border-color:#98a2b3}
+input:focus{outline:none;border-color:var(--focus);box-shadow:0 0 0 2px rgba(245,158,11,.2)}
+button,.button{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 11px;border:1px solid #d0d5dd;border-radius:7px;background:var(--surface);color:var(--ink);font-size:.78rem;font-weight:600;line-height:1;text-decoration:none;white-space:nowrap;cursor:pointer;transition:background-color .15s,border-color .15s,color .15s}
+button:hover,.button:hover{background:#f9fafb;border-color:#98a2b3}
+button.primary{border-color:var(--ink);background:var(--ink);color:#fff}
+button.primary:hover{border-color:#1d2939;background:#1d2939}
+.card{overflow:hidden;border:1px solid var(--line);border-radius:8px;background:var(--surface);box-shadow:0 1px 1px rgba(16,24,40,.025)}
+.breadcrumbs{margin:0 0 8px;min-width:0}
+.breadcrumb-list{display:flex;align-items:center;flex-wrap:wrap;gap:2px 5px;margin:0;padding:0;list-style:none;font-size:.71rem;line-height:1.35}
+.breadcrumb-list li{display:flex;align-items:center;gap:5px;min-width:0;overflow-wrap:anywhere}
+.breadcrumb-list li+li::before{content:"/";color:#98a2b3}
+.breadcrumb-list a{color:var(--muted);text-decoration:none}
+.breadcrumb-list a:hover{color:var(--ink);text-decoration:underline}
+.breadcrumb-list [aria-current=page]{color:var(--ink-2);font-weight:600}
+.page-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 10px;margin:0 0 10px}
+.heading-title{display:flex;align-items:center;gap:7px;min-width:0}
+h1{margin:0;font-size:1.42rem;line-height:1.25;font-weight:700;letter-spacing:-.025em;overflow-wrap:anywhere}
+h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01em;white-space:nowrap}
+.lede{margin:0;color:var(--muted);font-size:.78rem}
+.revision{display:inline-block;max-width:100%;overflow:hidden;padding:1px 6px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:#475467;font:600 .64rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;text-overflow:ellipsis;vertical-align:middle;white-space:nowrap}
+.overview{margin:0 0 10px}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:0;overflow:hidden;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+.stat{display:flex;align-items:baseline;justify-content:space-between;gap:6px;min-width:0;padding:7px 10px}
+.stat+.stat{border-left:1px solid var(--line)}
+.stat-label{margin:0;color:var(--muted);font-size:.69rem;line-height:1.3;white-space:nowrap}
+.stat-value{margin:0;font-size:.84rem;line-height:1.3;font-weight:650;letter-spacing:-.01em;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.stat-total{color:var(--muted);font-size:.72rem;font-weight:500}
+.stats-note{margin:4px 0 0;color:var(--muted);font-size:.69rem;line-height:1.35}
+.list-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;margin:0 0 7px}
+.list-toolbar h2{order:1}
+.filter-form{display:flex;align-items:center;flex:1 1 150px;gap:4px;max-width:250px;min-width:0;margin:0;order:2}
+.filter-form input{flex:1 1 100px;min-width:0;height:30px;min-height:30px;padding:0 8px;font-size:12px}
+.filter-form button{min-height:30px;padding:0 9px;font-size:.72rem}
+.clear{padding:2px;color:var(--muted);font-size:.7rem;text-decoration:none;white-space:nowrap}
+.clear:hover{color:var(--ink);text-decoration:underline}
+.control-groups{display:flex;align-items:center;flex-wrap:wrap;gap:5px 10px;margin-left:auto;order:3}
+.control-group{display:flex;align-items:center;gap:5px}
+.control-label{color:var(--muted);font-size:.67rem;font-weight:600;white-space:nowrap}
+.segmented{display:inline-flex;gap:1px;padding:2px;border:1px solid var(--line);border-radius:7px;background:#eef0f3}
+.segmented a{display:inline-flex;align-items:center;justify-content:center;min-height:24px;padding:0 8px;border-radius:5px;color:var(--muted);font-size:.69rem;font-weight:600;line-height:1;text-decoration:none;white-space:nowrap}
+.segmented a:hover{color:var(--ink)}
+.segmented a[aria-current=true]{background:var(--surface);color:var(--ink);box-shadow:0 1px 1px rgba(16,24,40,.1)}
+.model-table{--model-cols:minmax(0,1fr) 90px 76px 90px}
+.model-table.has-status{--model-cols:minmax(0,1fr) 90px 108px 76px 90px}
+.model-head,.model-row{display:grid;grid-template-columns:var(--model-cols);align-items:center;min-width:0}
+.model-head{border-bottom:1px solid var(--line);background:#f9fafb;color:var(--muted);font-size:.61rem;font-weight:700;letter-spacing:.045em;line-height:1.2;text-transform:uppercase}
+.model-head>span,.model-row>span{min-width:0;padding:0 8px}
+.model-head>span{padding-top:5px;padding-bottom:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-list,.file-list{list-style:none;margin:0;padding:0}
+.model-list>li+li,.file-list>li+li{border-top:1px solid var(--line-2)}
+.model-row{min-height:31px;padding:5px 0;color:var(--ink);text-decoration:none}
+.model-row:hover,.file-row:hover{background:#f9fafb}
+.model-row:hover .model-name,.file-row:hover .file-name{text-decoration:underline}
+.model-row:focus-visible,.file-row:focus-visible{position:relative;z-index:1;outline:2px solid var(--focus);outline-offset:-2px}
+.model-name{display:block;overflow:hidden;font-size:.82rem;font-weight:600;line-height:1.35;text-overflow:ellipsis;white-space:nowrap}
+.is-muted .model-name{color:#475467}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.c-files,.c-size{color:#475467;font-size:.74rem;white-space:nowrap}
+.status{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border:1px solid transparent;border-radius:999px;font-size:.63rem;font-weight:700;line-height:1.45;white-space:nowrap}
+.status::before{content:"";width:4px;height:4px;border-radius:50%;background:currentColor}
+.status-cached{border-color:#abefc6;background:#ecfdf3;color:#067647}
+.status-muted{border-color:var(--line);background:#f2f4f7;color:#475467}
+.file-table{--file-cols:minmax(0,1fr) 88px 78px}
+.file-head,.file-row{display:grid;grid-template-columns:var(--file-cols);align-items:center;min-width:0}
+.file-head{border-bottom:1px solid var(--line);background:#f9fafb;color:var(--muted);font-size:.61rem;font-weight:700;letter-spacing:.045em;line-height:1.2;text-transform:uppercase}
+.file-head>span,.file-row>span{min-width:0;padding:0 8px}
+.file-head>span{padding-top:5px;padding-bottom:5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-row{min-height:31px;padding:5px 0;color:var(--ink);text-decoration:none}
+.file-name-cell{display:flex;align-items:center;gap:7px;min-width:0}
+.file-icon{display:grid;place-items:center;flex:none;width:22px;height:22px;border-radius:5px;background:#f2f4f7;color:var(--muted)}
+.folder .file-icon{background:#fffaeb;color:#b54708}
+.file-icon svg{width:13px;height:13px}
+.file-name{min-width:0;overflow:hidden;font-size:.82rem;font-weight:550;line-height:1.35;text-overflow:ellipsis;white-space:nowrap}
+.file-size{color:#475467;font-size:.74rem;white-space:nowrap}
+.file-action{color:var(--muted);font-size:.69rem;font-weight:600;white-space:nowrap}
+.file-row:hover .file-action{color:var(--ink)}
+.empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px 14px;text-align:center}
+.empty-icon{display:grid;place-items:center;width:34px;height:34px;margin-bottom:6px;border-radius:8px;background:#f2f4f7;color:var(--muted)}
+.empty-icon svg{width:17px;height:17px}
+.empty-title{margin:0;color:var(--ink);font-size:.86rem;font-weight:650;line-height:1.35}
+.empty-text{margin:2px 0 0;max-width:46ch;color:var(--muted);font-size:.76rem;line-height:1.4}
+.empty-actions{display:flex;justify-content:center;flex-wrap:wrap;gap:6px;margin-top:8px}
+.empty-actions .button{min-height:30px;padding:0 10px;font-size:.73rem}
+.alert{margin:0 0 12px;padding:8px 10px;border:1px solid #fecdca;border-radius:8px;background:#fef3f2;color:#912018}
+.alert-title{margin:0;font-size:.8rem;font-weight:650;line-height:1.35}
+.alert-text{margin:2px 0 0;color:#b42318;font-size:.74rem;line-height:1.4}
+.back-row{margin:12px 0 0}
+.back-link{color:#475467;font-size:.76rem;text-decoration:none}
+.back-link:hover{color:var(--ink);text-decoration:underline}
+@media (max-width:640px){
+ .container{padding:0 12px}
+ main{padding-top:12px;padding-bottom:28px}
+ .header-inner{flex-wrap:wrap;gap:6px;min-height:0;padding-top:7px;padding-bottom:7px}
+ .lookup{flex:1 1 100%;max-width:none;margin-left:0}
+ input[type=text],input[type=search]{height:36px;min-height:36px;font-size:16px}
+ button,.button{min-height:36px}
+ .page-heading{gap:2px 8px;margin-bottom:8px}
+ .lede{font-size:.74rem}
+ .overview{margin-bottom:8px}
+ .stat{display:block;padding:6px 8px}
+ .stat-label{display:block;overflow:hidden;font-size:.63rem;text-overflow:ellipsis}
+ .stat-value{margin-top:1px;font-size:.78rem;text-align:left}
+ .stat-total{font-size:.68rem}
+ .stats-note{font-size:.65rem}
+ .list-toolbar{gap:5px 8px}
+ .control-groups{order:2;gap:5px 7px}
+ .filter-form{order:3;flex:1 1 100%;max-width:none}
+ .filter-form input{height:36px;min-height:36px;font-size:16px}
+ .filter-form button{min-height:36px;font-size:.76rem}
+ .control-label{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+ .segmented a{min-height:30px;padding:0 9px}
+ .model-table{--model-cols:minmax(0,1fr) 62px 46px}
+ .model-table.has-status{--model-cols:minmax(0,1fr) 62px 82px 46px}
+ .model-table .c-size{display:none}
+ .model-head,.file-head{font-size:.57rem;letter-spacing:.025em}
+ .model-head>span,.model-row>span{padding:0 5px}
+ .model-name,.file-name{font-size:.76rem}
+ .model-row,.file-row{min-height:33px;padding:6px 0}
+ .c-files,.c-size,.file-size{font-size:.7rem}
+ .status{padding:1px 4px;font-size:.59rem}
+ .status::before{width:3px;height:3px}
+ .file-table{--file-cols:minmax(0,1fr) 68px}
+ .file-table .c-action{display:none}
+ .file-icon{width:21px;height:21px}
+ .file-name-cell{gap:5px}
+ .empty{padding:20px 12px}
+}
+@media (max-width:360px){
+ .model-table{--model-cols:minmax(0,1fr) 62px}
+ .model-table.has-status{--model-cols:minmax(0,1fr) 62px 82px}
+ .model-table .c-files{display:none}
+}
+@media (max-width:420px){
+ .file-table{--file-cols:minmax(0,1fr) 62px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
-<div class="wrap">
-<div class="topbar">
-  <a class="brand" href="/"><span class="dot"></span>{{if .Repo}}{{.Repo}}{{else}}Models{{end}}</a>
-  {{if not .Repo}}<span class="summary">{{.TotalModels}} models · {{.TotalFiles}} files · {{.TotalSize}}</span>{{end}}
-</div>
-<form><input aria-label="Model and revision" placeholder="owner/model@revision" name="repo" value="{{.Repo}}{{if ne .Rev "main"}}@{{.Rev}}{{end}}" required><button class="primary">Open</button></form>
-{{if .Repo}}
-  <div class="card">
-    <a class="row" href="{{.Parent}}" aria-label="Parent folder">../{{if .Dir}} &nbsp; {{.Dir}}/{{end}}</a>
-    {{range .Rows}}<a class="row" href="{{.Link}}" {{if not .Folder}}download{{end}}>{{.Name}}{{if .Folder}}/{{else}}<small>{{.Size}}</small>{{end}}</a>
-    {{else}}<p class="empty">Empty folder</p>{{end}}
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <a class="brand" href="/">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 21 8l-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg></span>
+      <span>Model browser</span>
+    </a>
+    <form class="lookup" action="/" method="get" role="search" aria-label="Open a model">
+      <label class="sr-only" for="model-input">Model and revision</label>
+      <input id="model-input" name="repo" type="text" value="{{if .Error}}{{.Query}}{{else}}{{.Repo}}{{if ne .Rev "main"}}@{{.Rev}}{{end}}{{end}}" placeholder="owner/model [@revision]" title="Use owner/model or owner/model@revision. Opens main by default." autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <button class="primary" type="submit">Open</button>
+    </form>
+  </div>
+</header>
+<main class="container">
+{{if .Error}}
+  <div class="page-heading"><h1>{{.ErrorHeading}}</h1></div>
+  <div class="alert" role="alert">
+    <p class="alert-title">{{.ErrorMessage}}</p>
+    <p class="alert-text">{{.ErrorHint}}</p>
+  </div>
+  <p class="back-row"><a class="back-link" href="/">← Back to all models</a></p>
+{{else if .Repo}}
+  <nav class="breadcrumbs" aria-label="Breadcrumb">
+    <ol class="breadcrumb-list">
+      {{range .Crumbs}}<li>{{if .Current}}<span aria-current="page">{{.Label}}</span>{{else}}<a href="{{.Link}}">{{.Label}}</a>{{end}}</li>{{end}}
+    </ol>
+  </nav>
+  <div class="page-heading">
+    <div class="heading-title">
+      <h1>{{.Title}}</h1>
+      <span class="revision" title="{{.Rev}}">{{.Rev}}</span>
+    </div>
+    <p class="lede">Select a file to download it.</p>
+  </div>
+  <div class="card file-table">
+    {{if .Rows}}
+    <div class="file-head" aria-hidden="true">
+      <span>Name</span>
+      <span class="num">Size</span>
+      <span class="num c-action">Action</span>
+    </div>
+    <ul class="file-list">
+      {{range .Rows}}
+      <li>
+        <a class="file-row{{if .Folder}} folder{{end}}" href="{{.Link}}"{{if not .Folder}} download{{end}} title="{{.Name}}">
+          <span class="file-name-cell">
+            <span class="file-icon" aria-hidden="true">{{if .Folder}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5A1.5 1.5 0 0 1 5 6h4l2 2.25h8a1.5 1.5 0 0 1 1.5 1.5v7.75A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5v-10Z"/></svg>{{else}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.75h6l4 4V20.25H7V3.75Z"/><path d="M13 3.75v4h4"/></svg>{{end}}</span>
+            <span class="file-name">{{.Name}}{{if .Folder}}/{{end}}</span>
+          </span>
+          <span class="num file-size">{{if .Folder}}—{{else}}{{.Size}}{{end}}</span>
+          <span class="num file-action c-action">{{if .Folder}}Open{{else}}Download{{end}}</span>
+        </a>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}
+    <div class="empty">
+      <span class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5V6.75A1.75 1.75 0 0 1 5.75 5h12.5A1.75 1.75 0 0 1 20 6.75v6.75"/><path d="M4 13.5h5l1 2.25h4l1-2.25h5v4.75A1.75 1.75 0 0 1 18.25 20H5.75A1.75 1.75 0 0 1 4 18.25V13.5Z"/></svg></span>
+      <p class="empty-title">This folder is empty</p>
+      <p class="empty-text">Use the path above to go back, or open another model.</p>
+    </div>
+    {{end}}
   </div>
 {{else}}
-  {{if .HasAnyCached}}
-  <div class="toolbar">
-    <form>
-      <input aria-label="Filter repositories" placeholder="Filter by name..." name="q" value="{{.Filter}}">
-      {{if eq .Sort "size"}}<input type="hidden" name="sort" value="size">{{end}}
-      <button>Filter</button>
-      {{if .Filter}}<a class="clear" href="{{if eq .Sort "size"}}/?sort=size{{else}}/{{end}}">Clear</a>{{end}}
-    </form>
-    <div class="sort">
-      <a href="{{.SortNameURL}}" {{if ne .Sort "size"}}class="active"{{end}}>Name</a>
-      <a href="{{.SortSizeURL}}" {{if eq .Sort "size"}}class="active"{{end}}>Size</a>
-    </div>
+  <div class="page-heading">
+    <h1>Models</h1>
+    <p class="lede">Browse and download model files.</p>
   </div>
-  {{end}}
-  <div class="card">
-  {{if .Catalog}}
-    <table>
-      <thead><tr><th>Model</th><th>Revision</th><th class="num">Files</th><th class="num">Size</th></tr></thead>
-      <tbody>
-      {{range .Catalog}}
-        <tr>
-          <td><a href="{{.Link}}">{{.Repo}}</a></td>
-          <td><span class="rev">{{.Rev}}</span></td>
-          <td class="num">{{.Files}}</td>
-          <td class="num">{{.Size}}</td>
-        </tr>
+  {{if .HasModels}}
+  <div class="overview">
+    <dl class="stats">
+      {{if .HasCAS}}
+      <div class="stat" title="Models with at least one cached file"><dt class="stat-label">Models cached</dt><dd class="stat-value">{{.CachedModels}}{{if .TotalModels}} <span class="stat-total">of {{.TotalModels}}</span>{{end}}</dd></div>
+      <div class="stat" title="Cached files out of all indexed files"><dt class="stat-label">Files cached</dt><dd class="stat-value">{{.CachedFiles}}{{if .TotalFiles}} <span class="stat-total">of {{.TotalFiles}}</span>{{end}}</dd></div>
+      <div class="stat" title="Raw storage in the local CAS ({{.CASXorbCount}} xorbs)"><dt class="stat-label">Stored locally</dt><dd class="stat-value">{{.CASSize}}</dd></div>
+      {{else}}
+      <div class="stat"><dt class="stat-label">Models</dt><dd class="stat-value">{{.TotalModels}}</dd></div>
+      <div class="stat"><dt class="stat-label">Files</dt><dd class="stat-value">{{.TotalFiles}}</dd></div>
+      <div class="stat"><dt class="stat-label">Total size</dt><dd class="stat-value">{{.TotalSize}}</dd></div>
       {{end}}
-      </tbody>
-    </table>
-  {{else}}
-    <p class="empty">{{if .Filter}}No cached repositories match "{{.Filter}}".{{else}}No cached repositories yet.{{end}}</p>
-  {{end}}
+    </dl>
+    {{if .HasCAS}}<p class="stats-note">Only files marked Cached are stored locally. Not cached entries come from the upstream index.</p>{{end}}
   </div>
+  <section aria-labelledby="model-list-title">
+    <div class="list-toolbar">
+      <h2 id="model-list-title">{{if or .Filter .CachedOnly}}Filtered models{{else}}All models{{end}}</h2>
+      <form class="filter-form" action="/" method="get">
+        <label class="sr-only" for="model-filter">Filter models by name</label>
+        <input id="model-filter" name="q" type="search" value="{{.Filter}}" placeholder="Filter by name" enterkeyhint="search">
+        {{if eq .Sort "size"}}<input type="hidden" name="sort" value="size">{{end}}
+        {{if .CachedOnly}}<input type="hidden" name="cached" value="1">{{end}}
+        <button type="submit">Filter</button>
+        {{if .Filter}}<a class="clear" href="{{.ClearFilterURL}}">Clear</a>{{end}}
+      </form>
+      <div class="control-groups">
+        {{if .HasCAS}}
+        <div class="control-group">
+          <span class="control-label" id="cache-filter-label">Show</span>
+          <div class="segmented" role="group" aria-labelledby="cache-filter-label">
+            <a href="{{.AllURL}}"{{if not .CachedOnly}} aria-current="true"{{end}}>All</a>
+            <a href="{{.CachedOnlyURL}}"{{if .CachedOnly}} aria-current="true"{{end}}>Cached only</a>
+          </div>
+        </div>
+        {{end}}
+        <div class="control-group">
+          <span class="control-label" id="sort-label">Sort</span>
+          <div class="segmented" role="group" aria-labelledby="sort-label">
+            <a href="{{.SortNameURL}}"{{if ne .Sort "size"}} aria-current="true"{{end}}>Name</a>
+            <a href="{{.SortSizeURL}}"{{if eq .Sort "size"}} aria-current="true"{{end}}>Size</a>
+          </div>
+        </div>
+      </div>
+    </div>
+    {{if .Catalog}}
+    <div class="card model-table{{if .HasCAS}} has-status{{end}}">
+      <div class="model-head" aria-hidden="true">
+        <span>Model</span>
+        <span class="c-rev">Revision</span>
+        {{if .HasCAS}}<span class="c-status">Status</span>{{end}}
+        <span class="c-files num" title="Cached / indexed files">Files</span>
+        <span class="c-size num">Size</span>
+      </div>
+      <ul class="model-list">
+        {{range .Catalog}}
+        <li>
+          <a class="model-row{{if and $.HasCAS (not .CachedFiles)}} is-muted{{end}}" href="{{.Link}}" title="{{.Repo}}">
+            <span class="c-model"><span class="model-name">{{.Repo}}</span></span>
+            <span class="c-rev"><span class="revision" title="{{.Rev}}">{{.Rev}}</span></span>
+            {{if $.HasCAS}}
+            <span class="c-status">{{if .CachedFiles}}<span class="status status-cached">Cached</span>{{else}}<span class="status status-muted"{{if .SizeTitle}} title="{{.SizeTitle}}"{{end}}>Not cached</span>{{end}}</span>
+            {{end}}
+            <span class="c-files num">
+              {{if $.HasCAS}}<span aria-hidden="true">{{.CachedFiles}}/{{.Files}}</span><span class="sr-only">{{.CachedFiles}} of {{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} cached</span>{{else}}<span aria-hidden="true">{{.Files}}</span><span class="sr-only">{{.Files}} {{if eq .Files 1}}file{{else}}files{{end}}</span>{{end}}
+            </span>
+            <span class="c-size num"{{if and $.HasCAS .SizeTitle}} title="{{.SizeTitle}}"{{end}}>{{if and $.HasCAS (not .CachedFiles)}}—{{else}}{{.Size}}{{end}}</span>
+          </a>
+        </li>
+        {{end}}
+      </ul>
+    </div>
+    {{else}}
+    <div class="card empty">
+      <span class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5V6.75A1.75 1.75 0 0 1 5.75 5h12.5A1.75 1.75 0 0 1 20 6.75v6.75"/><path d="M4 13.5h5l1 2.25h4l1-2.25h5v4.75A1.75 1.75 0 0 1 18.25 20H5.75A1.75 1.75 0 0 1 4 18.25V13.5Z"/></svg></span>
+      {{if .Filter}}
+      <p class="empty-title">No models match “{{.Filter}}”</p>
+      <p class="empty-text">{{if .CachedOnly}}Try resetting the filters, or search for another model name.{{else}}Try another name, or clear the search to see every model.{{end}}</p>
+      <div class="empty-actions">{{if .CachedOnly}}<a class="button" href="/">Reset filters</a>{{else}}<a class="button" href="{{.ClearFilterURL}}">Clear search</a>{{end}}</div>
+      {{else if .CachedOnly}}
+      <p class="empty-title">No cached models yet</p>
+      <p class="empty-text">Nothing is stored on this server yet. Open a model above to start caching it, or show every indexed model.</p>
+      <div class="empty-actions"><a class="button" href="{{.AllURL}}">Show all models</a></div>
+      {{else}}
+      <p class="empty-title">No models match the current filters</p>
+      <div class="empty-actions"><a class="button" href="/">Reset filters</a></div>
+      {{end}}
+    </div>
+    {{end}}
+  </section>
+  {{else}}
+  <div class="card empty">
+    <span class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5V6.75A1.75 1.75 0 0 1 5.75 5h12.5A1.75 1.75 0 0 1 20 6.75v6.75"/><path d="M4 13.5h5l1 2.25h4l1-2.25h5v4.75A1.75 1.75 0 0 1 18.25 20H5.75A1.75 1.75 0 0 1 4 18.25V13.5Z"/></svg></span>
+    <p class="empty-title">No models yet</p>
+    <p class="empty-text">Open a model using the field above. Models you browse will appear here.</p>
+  </div>
+  {{end}}
 {{end}}
-</div>
+</main>
+</body>
 </html>

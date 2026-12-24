@@ -13,6 +13,7 @@ package s3store
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -36,17 +37,17 @@ var (
 // defaultHTTPClient bounds connect/TLS-handshake/response-header latency
 // (10s each) without a blanket request Timeout - a large xorb GET/PUT
 // can legitimately take longer than any single one of these phases
-// without being unhealthy. Mirrors internal/hfclient's own
-// defaultHTTPClient, with a sized idle connection pool so concurrent
-// GET/PUT/HEAD calls reuse TCP+TLS connections instead of hitting Go's
-// default MaxIdleConnsPerHost of 2.
+// without being unhealthy. HTTP/2 is explicitly disabled so concurrent
+// GET/PUT/Range requests spread across distinct TCP connections instead
+// of multiplexing onto a single TCP/HTTP2 flow-control window.
 var defaultHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

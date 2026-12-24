@@ -142,6 +142,7 @@ func main() {
 		resolvedCASURL = "http://localhost" + *addr
 	}
 	hubSrv := proxyhub.New(resolvedUpstreamHubURL, resolvedCASURL)
+	hubSrv.CASStats = casSrv.Embedded
 	if !*noCache {
 		if err := hubSrv.EnableDownloads(xorbStore, filepath.Join(*dataDir, "downloads")); err != nil {
 			log.Fatal(err)

@@ -1,6 +1,16 @@
 package hubserver
 
-import "sort"
+import (
+	"sort"
+
+	"github.com/guilt/xet-server/internal/merklehash"
+)
+
+// CachedFile summarizes public metadata for one indexed file entry.
+type CachedFile struct {
+	XetHash merklehash.Hash
+	Size    int64
+}
 
 // CachedRevision summarizes public metadata for one cached repo revision.
 // It never includes tokens, credentials, or lock owner details.
@@ -11,6 +21,7 @@ type CachedRevision struct {
 	FileCount int
 	TotalSize int64
 	SizeKnown bool
+	Files     []CachedFile
 }
 
 // ListCachedRevisions returns a snapshot of all cached repo/revision metadata
@@ -41,9 +52,11 @@ func (s *Server) ListCachedRevisions() []CachedRevision {
 			vs := revStates[j]
 			vs.mu.RLock()
 			fileCount := len(vs.files)
+			files := make([]CachedFile, 0, fileCount)
 			var totalSize int64
 			var sizeKnown bool
 			for _, f := range vs.files {
+				files = append(files, CachedFile{XetHash: f.XetHash, Size: f.Size})
 				if f.Size > 0 {
 					totalSize += f.Size
 					sizeKnown = true
@@ -58,6 +71,7 @@ func (s *Server) ListCachedRevisions() []CachedRevision {
 				FileCount: fileCount,
 				TotalSize: totalSize,
 				SizeKnown: sizeKnown,
+				Files:     files,
 			})
 		}
 	}

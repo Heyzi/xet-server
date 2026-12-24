@@ -1,6 +1,7 @@
 package proxyhub
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/guilt/xet-server/internal/auth"
+	"github.com/guilt/xet-server/internal/hfclient"
 	"github.com/guilt/xet-server/internal/merklehash"
 )
 
@@ -21,11 +23,13 @@ func TestExplorerCatalogEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("empty GET / status = %d", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "0 models · 0 files · —") {
-		t.Fatalf("missing empty summary in:\n%s", body)
-	}
-	if !strings.Contains(body, "No cached repositories yet.") {
-		t.Fatalf("missing empty message in:\n%s", body)
+	for _, want := range []string{
+		"No models yet",
+		"Open a model using the field above.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("empty catalog missing %q in:\n%s", want, body)
+		}
 	}
 
 	// Populate Embedded via IngestFile + snapshot round-trip.
@@ -66,10 +70,14 @@ func TestExplorerCatalogEmptyAndPopulated(t *testing.T) {
 	// Default sort by name: alpha/big, mid/unknown, zeta/small.
 	html := get("/")
 	for _, want := range []string{
-		"3 models · 4 files · 6 KiB",
+		`Models</dt><dd class="stat-value">3</dd>`,
+		`Files</dt><dd class="stat-value">4</dd>`,
+		`Total size</dt><dd class="stat-value">6 KiB</dd>`,
 		`/?repo=alpha%2Fbig&amp;rev=v2`,
 		`/?repo=zeta%2Fsmall&amp;rev=main`,
 		`/?repo=mid%2Funknown&amp;rev=main`,
+		`<span class="sr-only">2 files</span>`,
+		`<span class="sr-only">1 file</span>`,
 		"5 KiB",
 		"1 KiB",
 		"—",
@@ -102,7 +110,7 @@ func TestExplorerCatalogEmptyAndPopulated(t *testing.T) {
 
 	// Unmatched filter shows empty match message.
 	none := get("/?q=nonexistent")
-	if !strings.Contains(none, "No cached repositories match") {
+	if !strings.Contains(none, "No models match") || !strings.Contains(none, "Clear search") {
 		t.Fatalf("expected unmatched filter message:\n%s", none)
 	}
 
@@ -113,5 +121,195 @@ func TestExplorerCatalogEmptyAndPopulated(t *testing.T) {
 	restored.ServeHTTP(headRec, headReq)
 	if headRec.Code == http.StatusInternalServerError {
 		t.Fatalf("HEAD / returned 500")
+	}
+}
+
+type fakeCASStats struct {
+	present  map[merklehash.Hash]bool
+	xorbs    int
+	rawBytes int64
+}
+
+func (f fakeCASStats) CachedFileRecon(hashes []merklehash.Hash) map[merklehash.Hash]bool {
+	out := make(map[merklehash.Hash]bool)
+	for _, h := range hashes {
+		if f.present[h] {
+			out[h] = true
+		}
+	}
+	return out
+}
+func (f fakeCASStats) XorbStorageStats() (int, int64) { return f.xorbs, f.rawBytes }
+
+func TestExplorerCatalogWithCASStats(t *testing.T) {
+	s := New("http://127.0.0.1:1", "http://cas")
+
+	var cachedHash, missingHash merklehash.Hash
+	cachedHash[0] = 0x11
+	missingHash[0] = 0x22
+
+	// Repo with 2 cached references to the same xet_hash (deduped to 4 KiB) + 1 uncached file.
+	s.Embedded.IngestFile("model", "org/cached", "main", "a.bin", "", 4096, cachedHash)
+	s.Embedded.IngestFile("model", "org/cached", "main", "b.bin", "", 4096, cachedHash)
+	s.Embedded.IngestFile("model", "org/cached", "main", "c.bin", "", 8192, missingHash)
+	// Much larger metadata-only repo (0 cached in CAS).
+	s.Embedded.IngestFile("model", "org/meta-only", "main", "huge.bin", "", 1024*1024*1024, missingHash)
+
+	s.CASStats = fakeCASStats{
+		present:  map[merklehash.Hash]bool{cachedHash: true},
+		xorbs:    3,
+		rawBytes: 2048,
+	}
+
+	get := func(target string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	html := get("/")
+	for _, want := range []string{
+		`class="card model-table has-status"`,
+		`--model-cols:minmax(0,1fr) 90px 108px 76px 90px`,
+		`Models cached</dt><dd class="stat-value">1 <span class="stat-total">of 2</span></dd>`,
+		`Files cached</dt><dd class="stat-value">2 <span class="stat-total">of 4</span></dd>`,
+		`Stored locally</dt><dd class="stat-value">2 KiB</dd>`,
+		`<span aria-hidden="true">2/3</span><span class="sr-only">2 of 3 files cached</span>`,
+		"4 KiB",
+		`class="status status-cached">Cached</span>`,
+		`class="model-row is-muted"`,
+		`class="status status-muted"`,
+		`>Not cached</span>`,
+		`<span aria-hidden="true">0/1</span><span class="sr-only">0 of 1 file cached</span>`,
+		`title="Not cached locally. Upstream index size: 1 GiB."`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("GET / missing %q in:\n%s", want, html)
+		}
+	}
+
+	// Sort by size puts the actually cached repo ahead of the huge metadata-only repo.
+	bySize := get("/?sort=size")
+	if strings.Index(bySize, "org/cached") > strings.Index(bySize, "org/meta-only") {
+		t.Fatalf("expected org/cached before org/meta-only when sorted by cached size:\n%s", bySize)
+	}
+
+	// Cached-only filter hides metadata-only repos.
+	onlyCached := get("/?cached=1")
+	if !strings.Contains(onlyCached, "org/cached") || strings.Contains(onlyCached, "org/meta-only") {
+		t.Fatalf("unexpected cached=1 output:\n%s", onlyCached)
+	}
+	if !strings.Contains(onlyCached, `href="/?cached=1" aria-current="true"`) {
+		t.Fatalf("cached=1 does not mark the active filter:\n%s", onlyCached)
+	}
+}
+
+func TestExplorerFileBreadcrumbs(t *testing.T) {
+	s := downloadsForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[
+			{"type":"file","path":"config.json","size":12},
+			{"type":"file","path":"weights/model.safetensors","size":2048},
+			{"type":"file","path":"weights/encoder.safetensors","size":1024},
+			{"type":"file","path":"weights/archive/checkpoint.bin","size":4096}
+		]`))
+	}))
+
+	html := requestFile(s, http.MethodGet, "/?repo=org%2Fm&dir=weights", "", "").Body.String()
+	if !strings.Contains(html, `aria-label="Breadcrumb"`) {
+		t.Fatalf("missing breadcrumb navigation:\n%s", html)
+	}
+	if !strings.Contains(html, `href="/?repo=org%2Fm&amp;rev=main"`) {
+		t.Fatalf("missing clickable repository crumb:\n%s", html)
+	}
+	if !strings.Contains(html, `<span aria-current="page">weights</span>`) {
+		t.Fatalf("missing current folder crumb:\n%s", html)
+	}
+	if strings.Contains(html, "Parent folder") || strings.Contains(html, ">../") {
+		t.Fatalf("legacy parent row should be replaced by breadcrumbs:\n%s", html)
+	}
+	for _, want := range []string{
+		`class="card file-table"`,
+		`--file-cols:minmax(0,1fr) 88px 78px`,
+		"model.safetensors",
+		"2 KiB",
+		`<span class="num file-action c-action">Download</span>`,
+		`<span class="num file-action c-action">Open</span>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("file page missing %q:\n%s", want, html)
+		}
+	}
+}
+
+func TestExplorerErrorPages(t *testing.T) {
+	s := downloadsForTest(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Error-Code", "RepoNotFound")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"repository not found","detail":"raw upstream body"}`))
+	}))
+
+	rec := requestFile(s, http.MethodGet, "/?repo=org%2Fmissing%40v2", "", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing model status = %d", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/html") {
+		t.Fatalf("missing model Content-Type = %q", got)
+	}
+	if got := rec.Header().Get("X-Error-Code"); got != "RepoNotFound" {
+		t.Fatalf("missing model X-Error-Code = %q", got)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Model not found",
+		"No model or revision matches this name.",
+		`value="org/missing@v2"`,
+		"Back to all models",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("HTML error page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "raw upstream body") || strings.Contains(body, `application/json`) {
+		t.Fatalf("HTML error page leaked the raw upstream error:\n%s", body)
+	}
+
+	badName := requestFile(s, http.MethodGet, "/?repo=%2E%2E%2Fbad", "", "")
+	if badName.Code != http.StatusBadRequest || !strings.Contains(badName.Body.String(), "That model name isn’t valid") {
+		t.Fatalf("invalid model page = %d:\n%s", badName.Code, badName.Body.String())
+	}
+	badRev := requestFile(s, http.MethodGet, "/?repo=org%2Fm%40..", "", "")
+	if badRev.Code != http.StatusBadRequest || !strings.Contains(badRev.Body.String(), "That revision isn’t valid") {
+		t.Fatalf("invalid revision page = %d:\n%s", badRev.Code, badRev.Body.String())
+	}
+}
+
+func TestExplorerUpstreamErrorMessages(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		wantStatus  int
+		wantHeading string
+		wantMessage string
+	}{
+		{"not found", &hfclient.StatusError{Status: http.StatusNotFound}, http.StatusNotFound, "Model not found", "No model or revision matches this name."},
+		{"forbidden", &hfclient.StatusError{Status: http.StatusForbidden}, http.StatusForbidden, "Access denied", "You don’t have access to this model."},
+		{"rate limited", &hfclient.StatusError{Status: http.StatusTooManyRequests}, http.StatusTooManyRequests, "Too many requests", "The upstream Hub is rate limiting this request."},
+		{"upstream unavailable", &hfclient.StatusError{Status: http.StatusServiceUnavailable}, http.StatusServiceUnavailable, "Couldn’t open this model", "The upstream Hub is temporarily unavailable."},
+		{"network error", errors.New("dial tcp: connection refused"), http.StatusBadGateway, "Couldn’t open this model", "The upstream Hub couldn’t be reached."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status, heading, message, hint := explorerUpstreamError(tt.err)
+			if status != tt.wantStatus || heading != tt.wantHeading || message != tt.wantMessage {
+				t.Fatalf("explorerUpstreamError() = %d, %q, %q, %q", status, heading, message, hint)
+			}
+			if hint == "" {
+				t.Fatal("explorerUpstreamError() returned an empty hint")
+			}
+		})
 	}
 }

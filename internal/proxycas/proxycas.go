@@ -79,10 +79,10 @@ import (
 const (
 	// maxXorbPrefetchConcurrency bounds parallel xorb fetches inside a
 	// single reconstruction miss.
-	maxXorbPrefetchConcurrency = 4
+	maxXorbPrefetchConcurrency = 8
 	// maxPresignedConcurrency bounds parallel presigned range downloads
 	// for a single xorb.
-	maxPresignedConcurrency = 4
+	maxPresignedConcurrency = 16
 )
 
 var copyBufPool = sync.Pool{

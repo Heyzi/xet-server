@@ -30,3 +30,19 @@ func TestDefaultHTTPClient_BoundsAndReusesUpstreamConnections(t *testing.T) {
 		t.Errorf("IdleConnTimeout = %v, too short for connection reuse", tr.IdleConnTimeout)
 	}
 }
+
+func TestDefaultCDNHTTPClient_UsesHTTP11Pool(t *testing.T) {
+	tr, ok := defaultCDNHTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("defaultCDNHTTPClient.Transport = %T, want *http.Transport", defaultCDNHTTPClient.Transport)
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Error("defaultCDNHTTPClient.Transport.ForceAttemptHTTP2 = true, want false so parallel Range downloads spread across TCP connections")
+	}
+	if tr.TLSNextProto == nil {
+		t.Error("defaultCDNHTTPClient.Transport.TLSNextProto = nil, want non-nil empty map to disable HTTP/2")
+	}
+	if tr.MaxConnsPerHost < 64 {
+		t.Errorf("defaultCDNHTTPClient.Transport.MaxConnsPerHost = %d, want >= 64", tr.MaxConnsPerHost)
+	}
+}

@@ -84,6 +84,35 @@ func (s *Server) HasFileRecon(fileID merklehash.Hash) bool {
 	return ok
 }
 
+// CachedFileRecon returns the subset of hashes that currently have a
+// complete reconstruction indexed, acquiring fileReconMu once.
+func (s *Server) CachedFileRecon(hashes []merklehash.Hash) map[merklehash.Hash]bool {
+	present := make(map[merklehash.Hash]bool)
+	if len(hashes) == 0 {
+		return present
+	}
+	s.fileReconMu.RLock()
+	for _, h := range hashes {
+		if _, ok := s.fileRecon[h]; ok {
+			present[h] = true
+		}
+	}
+	s.fileReconMu.RUnlock()
+	return present
+}
+
+// XorbStorageStats returns the number of indexed xorbs and the sum of their
+// recorded raw (stored) byte lengths.
+func (s *Server) XorbStorageStats() (count int, rawBytes int64) {
+	s.xorbMu.RLock()
+	count = len(s.xorbRawLength)
+	for _, n := range s.xorbRawLength {
+		rawBytes += n
+	}
+	s.xorbMu.RUnlock()
+	return count, rawBytes
+}
+
 // handleReconstructionV1 implements GET /v1/reconstructions/{file_id}: looks
 // up the file's shard-derived reconstruction entries, clips them to the
 // requested byte range (via the standard HTTP Range header, inclusive end

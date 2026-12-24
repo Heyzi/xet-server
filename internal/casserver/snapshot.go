@@ -12,7 +12,7 @@ package casserver
 
 import (
 	"bufio"
-	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -107,74 +107,7 @@ func (s *Server) Snapshot(path string) error {
 		tmp.Close()
 		os.Remove(tmpName)
 	}
-	bw := bufio.NewWriterSize(tmp, 256*1024)
-	enc := json.NewEncoder(bw)
-
-	// Stream one index at a time so Snapshot never holds a full duplicate
-	// copy of all 7 maps simultaneously in RAM.
-	if _, err := fmt.Fprintf(bw, "{\"version\":%d", snapshotVersion); err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-	writeField := func(name string, v any) error {
-		if _, err := fmt.Fprintf(bw, ",%q:", name); err != nil {
-			return err
-		}
-		return enc.Encode(v)
-	}
-
-	s.fileReconMu.RLock()
-	err = writeField("file_recon", s.fileRecon)
-	s.fileReconMu.RUnlock()
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-
-	s.xorbMu.RLock()
-	if err = writeField("xorb_footers", s.xorbFooters); err == nil {
-		err = writeField("xorb_raw_length", s.xorbRawLength)
-	}
-	if err == nil && len(s.xorbLastAccess) > 0 {
-		nonZero := make(map[merklehash.Hash]time.Time, len(s.xorbLastAccess))
-		for k, v := range s.xorbLastAccess {
-			if !v.IsZero() {
-				nonZero[k] = v
-			}
-		}
-		if len(nonZero) > 0 {
-			err = writeField("xorb_last_access", nonZero)
-		}
-	}
-	s.xorbMu.RUnlock()
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-
-	s.sha256Mu.RLock()
-	err = writeField("sha256_to_xet", s.sha256ToXet)
-	s.sha256Mu.RUnlock()
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-
-	s.chunkDedupMu.RLock()
-	if err = writeField("chunk_hash_to_shard", s.chunkHashToShard); err == nil {
-		err = writeField("shard_bodies", s.shardBodies)
-	}
-	s.chunkDedupMu.RUnlock()
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-
-	if err := bw.WriteByte('}'); err != nil {
-		cleanup()
-		return fmt.Errorf("casserver: marshal snapshot: %w", err)
-	}
-	if err := bw.Flush(); err != nil {
+	if err := writeBinarySnapshot(s, tmp); err != nil {
 		cleanup()
 		return fmt.Errorf("casserver: write snapshot temp file: %w", err)
 	}
@@ -217,10 +150,25 @@ func (s *Server) loadSnapshot(path string, strict bool) error {
 	}
 	defer f.Close()
 
-	// Stream from disk so large snapshots never allocate a second copy of
-	// the raw JSON file in RAM alongside the decoded maps.
+	// Detect gzip-wrapped compact binary snapshots (v3) while staying
+	// fully backward compatible with legacy v2 JSON snapshots on disk/OBS.
+	br := bufio.NewReaderSize(f, 256*1024)
+	if peek, err := br.Peek(2); err == nil && peek[0] == 0x1f && peek[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return fmt.Errorf("casserver: open gzip snapshot: %w", err)
+		}
+		defer gz.Close()
+		br = bufio.NewReaderSize(gz, 256*1024)
+	}
+	if peek, err := br.Peek(4); err == nil && string(peek) == binarySnapshotMagic {
+		return loadBinarySnapshot(s, br, path, strict)
+	}
+
+	// Legacy JSON path: stream from disk so large snapshots never allocate
+	// a second copy of the raw JSON file in RAM alongside the decoded maps.
 	var snap snapshot
-	if err := json.NewDecoder(bufio.NewReaderSize(f, 256*1024)).Decode(&snap); err != nil {
+	if err := json.NewDecoder(br).Decode(&snap); err != nil {
 		// Peek at version on parse failure: fields whose type changed
 		// between snapshot versions (e.g. v1 chunk_hash_to_shard) fail
 		// decoding into the current struct.
@@ -248,48 +196,6 @@ func (s *Server) loadSnapshot(path string, strict bool) error {
 		return nil
 	}
 
-	if snap.FileRecon != nil {
-		s.fileRecon = snap.FileRecon
-	}
-	if snap.XorbFooters != nil {
-		s.xorbFooters = snap.XorbFooters
-	}
-	if snap.XorbRawLength != nil {
-		s.xorbRawLength = snap.XorbRawLength
-		// xorbLastAccess must have an entry for every restored xorb (the
-		// eviction sweep's EvictionCandidates indexes xorbLastAccess by
-		// the same keys as xorbRawLength) - backfilled to the zero Time
-		// value, which sorts as "oldest" against any real access,
-		// matching this file's top-level comment on why that's fine.
-		for hash := range snap.XorbRawLength {
-			if _, ok := s.xorbLastAccess[hash]; !ok {
-				s.xorbLastAccess[hash] = snap.XorbLastAccess[hash]
-			}
-		}
-	}
-	if snap.SHA256ToXet != nil {
-		s.sha256ToXet = snap.SHA256ToXet
-	}
-	if snap.ChunkHashToShard != nil {
-		s.chunkHashToShard = snap.ChunkHashToShard
-	}
-	if snap.ShardBodies != nil {
-		// Bodies are stored exactly as uploaded. A build before the keyed
-		// dedup fix may have stored a footer-carrying (still raw-hash)
-		// body instead; ReadShard accepts both shapes, and dedupAnswer
-		// keys whatever it parses, so no migration is needed.
-		for hash, body := range snap.ShardBodies {
-			shard, err := shardformat.ReadShard(bytes.NewReader(body))
-			if err != nil {
-				continue
-			}
-			for _, x := range shard.Xorbs {
-				if _, exists := s.xorbToShard[x.Header.XorbHash]; !exists {
-					s.xorbToShard[x.Header.XorbHash] = hash
-				}
-			}
-		}
-		s.shardBodies = snap.ShardBodies
-	}
+	applyRestoredSnapshot(s, snap.FileRecon, snap.XorbFooters, snap.XorbRawLength, snap.XorbLastAccess, snap.SHA256ToXet, snap.ChunkHashToShard, snap.ShardBodies)
 	return nil
 }

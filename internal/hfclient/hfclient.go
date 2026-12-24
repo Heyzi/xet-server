@@ -17,6 +17,7 @@ package hfclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -69,16 +70,18 @@ var defaultHTTPClient = &http.Client{
 	},
 }
 
-// defaultCDNHTTPClient is a dedicated pool for presigned CDN/object-storage
-// xorb downloads so high-concurrency byte transfers do not contend with or
-// exhaust the Hub/CAS API connection limit.
+// defaultCDNHTTPClient is a dedicated HTTP/1.1 connection pool for presigned
+// CDN/object-storage xorb downloads. HTTP/2 is explicitly disabled so parallel
+// Range requests to a single host spread across separate TCP connections
+// instead of sharing one TCP/HTTP2 flow-control window on high-RTT links.
 var defaultCDNHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(string, *tls.Conn) http.RoundTripper),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

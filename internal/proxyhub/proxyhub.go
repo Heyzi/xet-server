@@ -74,6 +74,13 @@ type CacheStats struct {
 	SingleflightShared uint64
 }
 
+// CASCacheStats reports which file hashes are actually cached in CAS and
+// returns the total stored xorb count and raw byte length.
+type CASCacheStats interface {
+	CachedFileRecon(hashes []merklehash.Hash) map[merklehash.Hash]bool
+	XorbStorageStats() (count int, rawBytes int64)
+}
+
 // Server wraps an embedded *hubserver.Server, filling it from upstream
 // on demand. See the package doc comment for the overall design.
 type Server struct {
@@ -82,6 +89,11 @@ type Server struct {
 
 	// Hub is the upstream client for the real Hub API.
 	Hub *hfclient.Client
+
+	// CASStats optionally connects the explorer UI to the real CAS index so
+	// it can distinguish actually cached files/bytes from indexed upstream
+	// metadata. Nil preserves the metadata-only view.
+	CASStats CASCacheStats
 
 	// Embedded is the real serving engine for repo-info/tree/resolve -
 	// exported so a caller (cmd/xet-proxyd) can call its own

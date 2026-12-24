@@ -189,7 +189,7 @@ func (s *Server) storePreparedXorb(ctx context.Context, claimedHash merklehash.H
 	}
 
 	s.xorbMu.Lock()
-	s.xorbFooters[claimedHash] = footer
+	s.xorbFooters[claimedHash] = compactFooter(footer)
 	s.xorbRawLength[claimedHash] = size
 	s.xorbLastAccess[claimedHash] = time.Now()
 	s.xorbMu.Unlock()

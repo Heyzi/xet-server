@@ -337,6 +337,7 @@ func (s *Server) xorbMeta(ctx context.Context, hash merklehash.Hash) (footer xor
 		footer = existing
 		size = s.xorbRawLength[hash]
 	} else {
+		footer = compactFooter(footer)
 		s.xorbFooters[hash] = footer
 		s.xorbRawLength[hash] = size
 		s.xorbLastAccess[hash] = time.Now()

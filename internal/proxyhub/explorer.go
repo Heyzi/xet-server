@@ -1,9 +1,11 @@
 package proxyhub
 
 import (
+	"bytes"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/guilt/xet-server/internal/auth"
 	"github.com/guilt/xet-server/internal/hfclient"
+	"github.com/guilt/xet-server/internal/merklehash"
 )
 
 //go:embed explorer.html
@@ -30,13 +33,21 @@ type item struct {
 	Folder           bool
 }
 
+type breadcrumb struct {
+	Label, Link string
+	Current     bool
+}
+
 type catalogRow struct {
-	Repo      string
-	Rev       string
-	Link      string
-	Files     int
-	Size      string
-	totalSize int64
+	Repo        string
+	Rev         string
+	Link        string
+	Files       int
+	CachedFiles int
+	Size        string
+	SizeTitle   string
+	totalSize   int64
+	cachedSize  int64
 }
 
 func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
@@ -44,24 +55,38 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	repo, rev, dir := strings.TrimSpace(q.Get("repo")), q.Get("rev"), q.Get("dir")
+	repoQuery := strings.TrimSpace(q.Get("repo"))
+	repo, rev, dir := repoQuery, q.Get("rev"), q.Get("dir")
 	filter := strings.TrimSpace(q.Get("q"))
 	sortBy := q.Get("sort")
+	cachedOnly := q.Get("cached") == "1"
 	if id, ref, ok := strings.Cut(repo, "@"); ok {
 		repo, rev = id, ref
 	}
 	if rev == "" {
 		rev = "main"
 	}
-	if (repo != "" && !repoName.MatchString(repo)) || rev == ".." || rev == "." || strings.ContainsAny(rev, "/\\") {
-		http.Error(w, "Use owner/model and a branch, tag or commit", 400)
+	if repo != "" && !repoName.MatchString(repo) {
+		writeExplorerError(w, http.StatusBadRequest, repoQuery,
+			"That model name isn’t valid",
+			"Use owner/model, or owner/model@revision.",
+			"For example, org/my-model or org/my-model@v2. A revision cannot contain slashes.")
+		return
+	}
+	if rev == ".." || rev == "." || strings.ContainsAny(rev, "/\\") {
+		writeExplorerError(w, http.StatusBadRequest, repoQuery,
+			"That revision isn’t valid",
+			"Revisions can’t contain slashes, or be “.” or “..”.",
+			"Use a branch, tag, or commit after @, for example org/my-model@v2.")
 		return
 	}
 	var rows []item
 	var catalog []catalogRow
-	var totalModels, totalFiles int
-	var totalBytes int64
+	var totalModels, totalFiles, cachedModels, cachedFiles int
+	var totalBytes, casRawBytes int64
+	var casXorbCount int
 	var totalSizeKnown bool
+	hasCAS := s.CASStats != nil
 	link := func(repo, rev, dir string) string {
 		vals := url.Values{"repo": {repo}, "rev": {rev}}
 		if dir != "" {
@@ -73,21 +98,65 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 	if repo == "" {
 		s.dlMetrics.explorer[ExplorerOutcomeRoot].Add(1)
 		seen := map[string]bool{}
+		cachedRepos := map[string]bool{}
 		if s.Embedded != nil {
-			for _, cr := range s.Embedded.ListCachedRevisions() {
+			revs := s.Embedded.ListCachedRevisions()
+			var casPresent map[merklehash.Hash]bool
+			if hasCAS {
+				allHashes := make([]merklehash.Hash, 0, len(revs)*4)
+				for _, cr := range revs {
+					for _, f := range cr.Files {
+						if !f.XetHash.IsZero() {
+							allHashes = append(allHashes, f.XetHash)
+						}
+					}
+				}
+				casPresent = s.CASStats.CachedFileRecon(allHashes)
+			}
+			for _, cr := range revs {
 				key := cr.RepoID + "@" + cr.Revision
 				seen[key] = true
 				sizeStr := "—"
-				if cr.SizeKnown {
+				sizeTitle := ""
+				var rowCachedFiles int
+				var rowCachedSize int64
+				if hasCAS {
+					seenHash := map[string]struct{}{}
+					for _, f := range cr.Files {
+						if !f.XetHash.IsZero() && casPresent[f.XetHash] {
+							rowCachedFiles++
+							h := f.XetHash.Hex()
+							if _, dup := seenHash[h]; !dup {
+								seenHash[h] = struct{}{}
+								if f.Size > 0 {
+									rowCachedSize += f.Size
+								}
+							}
+						}
+					}
+					if rowCachedFiles > 0 {
+						cachedRepos[cr.RepoID] = true
+						cachedFiles += rowCachedFiles
+						sizeStr = fileSize(rowCachedSize)
+						if cr.SizeKnown && cr.TotalSize > rowCachedSize {
+							sizeTitle = "Cached files in this revision. Upstream index size: " + fileSize(cr.TotalSize) + "."
+						}
+					} else if cr.SizeKnown {
+						sizeTitle = "Not cached locally. Upstream index size: " + fileSize(cr.TotalSize) + "."
+					}
+				} else if cr.SizeKnown {
 					sizeStr = fileSize(cr.TotalSize)
 				}
 				catalog = append(catalog, catalogRow{
-					Repo:      cr.RepoID,
-					Rev:       cr.Revision,
-					Link:      link(cr.RepoID, cr.Revision, ""),
-					Files:     cr.FileCount,
-					Size:      sizeStr,
-					totalSize: cr.TotalSize,
+					Repo:        cr.RepoID,
+					Rev:         cr.Revision,
+					Link:        link(cr.RepoID, cr.Revision, ""),
+					Files:       cr.FileCount,
+					CachedFiles: rowCachedFiles,
+					Size:        sizeStr,
+					SizeTitle:   sizeTitle,
+					totalSize:   cr.TotalSize,
+					cachedSize:  rowCachedSize,
 				})
 				if cr.SizeKnown {
 					totalBytes += cr.TotalSize
@@ -95,6 +164,9 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 				}
 				totalFiles += cr.FileCount
 			}
+		}
+		if hasCAS {
+			casXorbCount, casRawBytes = s.CASStats.XorbStorageStats()
 		}
 		if root != "" {
 			owners, _ := os.ReadDir(root)
@@ -115,12 +187,22 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		// Count unique models across all cached entries (before filter).
+		// Count unique models across all entries (before filter).
 		uniqueRepos := map[string]bool{}
 		for _, c := range catalog {
 			uniqueRepos[c.Repo] = true
 		}
 		totalModels = len(uniqueRepos)
+		cachedModels = len(cachedRepos)
+		if hasCAS && cachedOnly {
+			filtered := catalog[:0]
+			for _, c := range catalog {
+				if c.CachedFiles > 0 {
+					filtered = append(filtered, c)
+				}
+			}
+			catalog = filtered
+		}
 		if filter != "" {
 			needle := strings.ToLower(filter)
 			filtered := catalog[:0]
@@ -133,6 +215,11 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		}
 		if sortBy == "size" {
 			sort.Slice(catalog, func(i, j int) bool {
+				if hasCAS {
+					if catalog[i].cachedSize != catalog[j].cachedSize {
+						return catalog[i].cachedSize > catalog[j].cachedSize
+					}
+				}
 				if catalog[i].totalSize != catalog[j].totalSize {
 					return catalog[i].totalSize > catalog[j].totalSize
 				}
@@ -153,7 +240,12 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 	} else {
 		entries, err := s.browseTree(r, repo, rev, dir != "")
 		if err != nil {
-			writeUpstreamError(w, err)
+			status, heading, message, hint := explorerUpstreamError(err)
+			var statusErr *hfclient.StatusError
+			if errors.As(err, &statusErr) && statusErr.ErrorCode != "" {
+				w.Header().Set("X-Error-Code", statusErr.ErrorCode)
+			}
+			writeExplorerError(w, status, repoQuery, heading, message, hint)
 			return
 		}
 		folders := map[string]bool{}
@@ -183,19 +275,37 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 			return rows[i].Name < rows[j].Name
 		})
 	}
-	parent := "/"
-	if dir != "" {
-		base := path.Dir(dir)
-		if base == "." {
-			base = ""
+	title := "Models"
+	var crumbs []breadcrumb
+	if repo != "" {
+		title = repo
+		crumbs = append(crumbs, breadcrumb{Label: "Models", Link: "/"}, breadcrumb{Label: repo, Link: link(repo, rev, "")})
+		var segments []string
+		for _, segment := range strings.Split(dir, "/") {
+			if segment != "" {
+				segments = append(segments, segment)
+			}
 		}
-		parent = link(repo, rev, base)
+		prefix := ""
+		for i, segment := range segments {
+			prefix = path.Join(prefix, segment)
+			crumbs = append(crumbs, breadcrumb{Label: segment, Link: link(repo, rev, prefix), Current: i == len(segments)-1})
+		}
+		if len(segments) == 0 {
+			crumbs[len(crumbs)-1].Current = true
+		} else {
+			title = segments[len(segments)-1]
+		}
 	}
 	totalSizeStr := "—"
 	if totalSizeKnown {
 		totalSizeStr = fileSize(totalBytes)
 	}
-	sortURL := func(mode string) string {
+	casSizeStr := "0 B"
+	if casRawBytes > 0 {
+		casSizeStr = fileSize(casRawBytes)
+	}
+	queryURL := func(mode string, onlyCached bool) string {
 		vals := url.Values{}
 		if filter != "" {
 			vals.Set("q", filter)
@@ -203,30 +313,97 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 		if mode != "" && mode != "name" {
 			vals.Set("sort", mode)
 		}
+		if onlyCached {
+			vals.Set("cached", "1")
+		}
 		if enc := vals.Encode(); enc != "" {
 			return "/?" + enc
 		}
 		return "/"
 	}
+	writeExplorerHTML(w, http.StatusOK, map[string]any{
+		"Repo":           repo,
+		"Rev":            rev,
+		"Dir":            dir,
+		"Title":          title,
+		"Rows":           rows,
+		"Catalog":        catalog,
+		"Crumbs":         crumbs,
+		"Filter":         filter,
+		"Sort":           sortBy,
+		"CachedOnly":     cachedOnly,
+		"HasCAS":         hasCAS,
+		"HasModels":      totalModels > 0,
+		"SortNameURL":    queryURL("name", cachedOnly),
+		"SortSizeURL":    queryURL("size", cachedOnly),
+		"AllURL":         queryURL(sortBy, false),
+		"CachedOnlyURL":  queryURL(sortBy, true),
+		"ClearFilterURL": queryURL(sortBy, cachedOnly),
+		"TotalModels":    totalModels,
+		"TotalFiles":     totalFiles,
+		"TotalSize":      totalSizeStr,
+		"CachedModels":   cachedModels,
+		"CachedFiles":    cachedFiles,
+		"CASSize":        casSizeStr,
+		"CASXorbCount":   casXorbCount,
+	})
+}
+
+func writeExplorerError(w http.ResponseWriter, status int, query, heading, message, hint string) {
+	writeExplorerHTML(w, status, map[string]any{
+		"Error":        true,
+		"Query":        query,
+		"ErrorHeading": heading,
+		"ErrorMessage": message,
+		"ErrorHint":    hint,
+	})
+}
+
+func writeExplorerHTML(w http.ResponseWriter, status int, data map[string]any) {
+	var body bytes.Buffer
+	if err := explorerPage.Execute(&body, data); err != nil {
+		http.Error(w, "render explorer: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
-	explorerPage.Execute(w, map[string]any{
-		"Repo":         repo,
-		"Rev":          rev,
-		"Dir":          dir,
-		"Parent":       parent,
-		"Rows":         rows,
-		"Catalog":      catalog,
-		"Filter":       filter,
-		"Sort":         sortBy,
-		"SortNameURL":  sortURL("name"),
-		"SortSizeURL":  sortURL("size"),
-		"TotalModels":  totalModels,
-		"TotalFiles":   totalFiles,
-		"TotalSize":    totalSizeStr,
-		"HasAnyCached": totalModels > 0,
-	})
+	w.WriteHeader(status)
+	_, _ = w.Write(body.Bytes())
+}
+
+func explorerUpstreamError(err error) (status int, heading, message, hint string) {
+	var statusErr *hfclient.StatusError
+	if !errors.As(err, &statusErr) || statusErr.Status < 400 || statusErr.Status > 599 {
+		return http.StatusBadGateway,
+			"Couldn’t open this model",
+			"The upstream Hub couldn’t be reached.",
+			"Check your connection, then try again."
+	}
+	status = statusErr.Status
+	switch status {
+	case http.StatusNotFound:
+		return status, "Model not found",
+			"No model or revision matches this name.",
+			"Check the spelling of the model and revision, then try again."
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return status, "Access denied",
+			"You don’t have access to this model.",
+			"Check your credentials, or try a different model."
+	case http.StatusTooManyRequests:
+		return status, "Too many requests",
+			"The upstream Hub is rate limiting this request.",
+			"Wait a moment, then try again."
+	default:
+		if status >= 500 {
+			return status, "Couldn’t open this model",
+				"The upstream Hub is temporarily unavailable.",
+				"Try again in a moment."
+		}
+		return status, "Couldn’t open this model",
+			"The upstream Hub rejected this request.",
+			"Check the model name and revision, then try again."
+	}
 }
 
 func fileSize(n int64) string {
