@@ -47,7 +47,6 @@ import (
 	"github.com/guilt/xet-server/internal/proxycas"
 	"github.com/guilt/xet-server/internal/proxyhub"
 	"github.com/guilt/xet-server/internal/ratelimit"
-	"github.com/guilt/xet-server/internal/storage/fsstore"
 )
 
 func main() {
@@ -68,6 +67,7 @@ func main() {
 	rateLimitRPS := flag.Float64("rate-limit-rps", 0, "if > 0, cap sustained requests per source IP to this many requests/second, on BOTH ports and every route (not just uploads, unlike cmd/xetd's own -rate-limit-rps: a read that misses this proxy's cache costs a real outbound call to huggingface.co just as much as a write does). Burst allowance via -rate-limit-burst")
 	rateLimitBurst := flag.Float64("rate-limit-burst", 20, "burst allowance for -rate-limit-rps - how many requests a source IP can make immediately before the per-second rate applies")
 	flag.Parse()
+	*snapshotInterval = resolveSnapshotInterval(*snapshotInterval)
 
 	if os.Getenv("DEBUG") != "" {
 		slog.SetLogLoggerLevel(slog.LevelDebug)
@@ -87,7 +87,7 @@ func main() {
 		log.Fatalf("create data dir: %v", err)
 	}
 
-	xorbStore, err := fsstore.New(*dataDir + "/xorbs")
+	xorbStore, snapshotStore, err := newXorbStore(*dataDir)
 	if err != nil {
 		log.Fatalf("init xorb store: %v", err)
 	}
@@ -108,7 +108,17 @@ func main() {
 	// pointed at this proxy's -data dir would find no snapshot at all
 	// and start with zero cached Hub metadata.
 	casSnapshotPath := filepath.Join(*dataDir, "casserver-snapshot.json")
-	if err := casSrv.Embedded.LoadSnapshot(casSnapshotPath); err != nil {
+	hubSnapshotPath := filepath.Join(*dataDir, "hubserver-snapshot.json")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	loadCAS := casSrv.Embedded.LoadSnapshot
+	if snapshotStore != nil {
+		if err := restoreSnapshots(ctx, snapshotStore, casSnapshotPath, hubSnapshotPath); err != nil {
+			log.Fatalf("restore snapshots: %v", err)
+		}
+		loadCAS = casSrv.Embedded.LoadSnapshotStrict
+	}
+	if err := loadCAS(casSnapshotPath); err != nil {
 		log.Fatalf("load CAS snapshot: %v", err)
 	}
 	// A snapshot is only an index; reconcile its recorded xorb lengths (and
@@ -126,7 +136,6 @@ func main() {
 	hubSrv.CacheTTL = *cacheTTL
 	hubSrv.MetadataCallTimeout = *metadataCallTimeout
 
-	hubSnapshotPath := filepath.Join(*dataDir, "hubserver-snapshot.json")
 	if err := hubSrv.Embedded.LoadSnapshot(hubSnapshotPath); err != nil {
 		log.Fatalf("load Hub snapshot: %v", err)
 	}
@@ -147,9 +156,6 @@ func main() {
 		hubSrv.SetRateLimiter(limiter)
 		slog.Info("rate limiting enabled on both ports", "requestsPerSecond", *rateLimitRPS, "burst", *rateLimitBurst)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	// servers accumulates every http.Server this process starts, so
 	// shutdown (below) can gracefully drain all of them, not just the
@@ -172,7 +178,7 @@ func main() {
 
 		hubHTTPServer = &http.Server{
 			Addr:    *hubAddr,
-			Handler: logRequests(hubMux),
+			Handler: instrumentHandler("hub", logRequests(hubMux)),
 			// ReadHeaderTimeout/IdleTimeout bound how long a slow or
 			// hostile client can hold a connection open before sending
 			// a complete request - deliberately no blanket
@@ -196,20 +202,19 @@ func main() {
 		slog.Warn("xet-proxyd starting with the Hub-facing proxy disabled (-hub-addr empty); only the CAS-facing proxy on -addr will run, and it can only serve xorbs it already learned an upstream CAS URL for in a previous run. Point HF_ENDPOINT at -hub-addr and pass it here to use `hf` through this proxy end-to-end")
 	}
 
-	if *snapshotInterval > 0 {
-		go runSnapshotLoop(ctx, *snapshotInterval, []snapshotTarget{
-			{"proxycas", casSnapshotPath, casSrv.Embedded},
-			{"proxyhub", hubSnapshotPath, hubSrv.Embedded},
-		})
-	}
+	targets := []snapshotTarget{{"proxycas", casSnapshotPath, casSrv.Embedded}, {"proxyhub", hubSnapshotPath, hubSrv.Embedded}}
+	loop := startSnapshotLoop(ctx, *snapshotInterval, snapshotStore, targets)
+	startBucketMetricsLoop(ctx, xorbStore, snapshotStore)
 
 	slog.Info("xet-proxyd CAS-facing proxy listening", "addr", *addr, "dataDir", *dataDir, "noCache", *noCache)
 	casMux := http.NewServeMux()
+	casMux.HandleFunc("GET /readyz", readyHandler(ctx))
+	casMux.HandleFunc("GET /metrics", metricsHandler())
 	casMux.Handle("/api-docs/", http.StripPrefix("/api-docs/", apidocs.Handler()))
 	casMux.Handle("/", withLandingPage(withUpstreamCASClient(hubSrv, casSrv), landingpage.ProxyCASHandler(*addr, *hubAddr)))
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           logRequests(casMux),
+		Handler:           instrumentHandler("cas", logRequests(casMux)),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -241,12 +246,7 @@ func main() {
 			slog.Warn("server did not shut down cleanly within the timeout", "addr", srv.Addr, "error", err)
 		}
 	}
-	if err := casSrv.Embedded.Snapshot(casSnapshotPath); err != nil {
-		slog.Error("final CAS snapshot failed", "error", err)
-	}
-	if err := hubSrv.Embedded.Snapshot(hubSnapshotPath); err != nil {
-		slog.Error("final Hub snapshot failed", "error", err)
-	}
+	flushSnapshotsOnShutdown(loop, snapshotStore, targets)
 }
 
 // withLandingPage wraps next so an exact "GET /" request is answered by
