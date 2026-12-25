@@ -264,7 +264,7 @@ h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01
     <dl class="stats">
       {{if .HasCAS}}
       <div class="stat" title="Models with at least one cached file"><dt class="stat-label">Models cached</dt><dd class="stat-value">{{.CachedModels}}{{if .TotalModels}} <span class="stat-total">of {{.TotalModels}}</span>{{end}}</dd></div>
-      <div class="stat" title="Cached files out of all indexed files"><dt class="stat-label">Files cached</dt><dd class="stat-value">{{.CachedFiles}}{{if .TotalFiles}} <span class="stat-total">of {{.TotalFiles}}</span>{{end}}</dd></div>
+      <div class="stat" title="Cached Xet files out of all indexed Xet files"><dt class="stat-label">Files cached</dt><dd class="stat-value">{{.CachedFiles}}{{if .TotalFiles}} <span class="stat-total">of {{.TotalFiles}}</span>{{end}}</dd></div>
       <div class="stat" title="Raw storage in the local CAS ({{.CASXorbCount}} xorbs)"><dt class="stat-label">Stored locally</dt><dd class="stat-value">{{.CASSize}}</dd></div>
       {{else}}
       <div class="stat"><dt class="stat-label">Models</dt><dd class="stat-value">{{.TotalModels}}</dd></div>
@@ -272,7 +272,7 @@ h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01
       <div class="stat"><dt class="stat-label">Total size</dt><dd class="stat-value">{{.TotalSize}}</dd></div>
       {{end}}
     </dl>
-    {{if .HasCAS}}<p class="stats-note">Only files marked Cached are stored locally. Not cached entries come from the upstream index.</p>{{end}}
+    {{if .HasCAS}}<p class="stats-note">File counts cover Xet files only; configs, READMEs, and other non-Xet files are served separately. Not cached entries come from the upstream index.</p>{{end}}
   </div>
   <section aria-labelledby="model-list-title">
     <div class="list-toolbar">
@@ -310,7 +310,7 @@ h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01
         <span>Group / Model</span>
         <span class="c-rev">Revision</span>
         {{if .HasCAS}}<span class="c-status">Status</span>{{end}}
-        <span class="c-files num" title="Cached / indexed files">Files</span>
+        <span class="c-files num"{{if .HasCAS}} title="Cached / indexed Xet files"{{else}} title="Indexed files"{{end}}>Files</span>
         <span class="c-size num">Size</span>
       </div>
       {{range .Groups}}
@@ -327,7 +327,7 @@ h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01
           <span class="c-status">{{if .CachedModels}}<span class="status status-cached">{{.CachedModels}}/{{.Models}}</span>{{else}}<span class="status status-muted"{{if .SizeTitle}} title="{{.SizeTitle}}"{{end}}>Not cached</span>{{end}}</span>
           {{end}}
           <span class="c-files num">
-            {{if $.HasCAS}}<span aria-hidden="true">{{.CachedFiles}}/{{.Files}}</span><span class="sr-only">{{.CachedFiles}} of {{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} cached in {{.Owner}}</span>{{else}}<span aria-hidden="true">{{.Files}}</span><span class="sr-only">{{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} in {{.Owner}}</span>{{end}}
+            {{if $.HasCAS}}{{if .Files}}<span aria-hidden="true">{{.CachedFiles}}/{{.Files}}</span><span class="sr-only">{{.CachedFiles}} of {{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} cached in {{.Owner}}</span>{{else}}<span aria-hidden="true">—</span><span class="sr-only">No Xet files indexed in {{.Owner}}</span>{{end}}{{else}}<span aria-hidden="true">{{.Files}}</span><span class="sr-only">{{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} in {{.Owner}}</span>{{end}}
           </span>
           <span class="c-size num"{{if and $.HasCAS .SizeTitle}} title="{{.SizeTitle}}"{{end}}>{{if and $.HasCAS (not .CachedFiles)}}—{{else}}{{.Size}}{{end}}</span>
         </summary>
@@ -341,7 +341,7 @@ h2{margin:0;font-size:.88rem;line-height:1.3;font-weight:700;letter-spacing:-.01
               <span class="c-status">{{if .CachedFiles}}<span class="status status-cached">Cached</span>{{else}}<span class="status status-muted"{{if .SizeTitle}} title="{{.SizeTitle}}"{{end}}>Not cached</span>{{end}}</span>
               {{end}}
               <span class="c-files num">
-                {{if $.HasCAS}}<span aria-hidden="true">{{.CachedFiles}}/{{.Files}}</span><span class="sr-only">{{.CachedFiles}} of {{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} cached</span>{{else}}<span aria-hidden="true">{{.Files}}</span><span class="sr-only">{{.Files}} {{if eq .Files 1}}file{{else}}files{{end}}</span>{{end}}
+                {{if $.HasCAS}}{{if .Files}}<span aria-hidden="true">{{.CachedFiles}}/{{.Files}}</span><span class="sr-only">{{.CachedFiles}} of {{.Files}} {{if eq .Files 1}}file{{else}}files{{end}} cached</span>{{else}}<span aria-hidden="true">—</span><span class="sr-only">No Xet files indexed</span>{{end}}{{else}}<span aria-hidden="true">{{.Files}}</span><span class="sr-only">{{.Files}} {{if eq .Files 1}}file{{else}}files{{end}}</span>{{end}}
               </span>
               <span class="c-size num"{{if and $.HasCAS .SizeTitle}} title="{{.SizeTitle}}"{{end}}>{{if and $.HasCAS (not .CachedFiles)}}—{{else}}{{.Size}}{{end}}</span>
             </a>

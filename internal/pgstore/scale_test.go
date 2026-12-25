@@ -198,7 +198,7 @@ func TestBulkMetadata(t *testing.T) {
 		t.Fatal(size, ok)
 	}
 	revs, err := hub.RevisionStats(ctx)
-	if err != nil || len(revs) != 1 || revs[0].CachedFiles != 2050 || revs[0].CachedBytes != 5 || revs[0].FileCount != 2051 || revs[0].TotalSize != 10252 {
+	if err != nil || len(revs) != 1 || revs[0].CachedFiles != 2050 || revs[0].CachedBytes != 5 || revs[0].FileCount != 2051 || revs[0].XetFileCount != 2050 || revs[0].TotalSize != 10252 {
 		t.Fatal(revs, err)
 	}
 	empty := f

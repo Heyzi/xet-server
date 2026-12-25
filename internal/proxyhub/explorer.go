@@ -336,6 +336,10 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 				} else if cr.SizeKnown {
 					sizeStr = fileSize(cr.TotalSize)
 				}
+				rowFiles := cr.FileCount
+				if hasCAS {
+					rowFiles = cr.XetFileCount
+				}
 				owner, name := splitRepoID(cr.RepoID)
 				catalog = append(catalog, catalogRow{
 					Owner:       owner,
@@ -343,7 +347,7 @@ func (s *Server) explorer(w http.ResponseWriter, r *http.Request) {
 					Repo:        cr.RepoID,
 					Rev:         cr.Revision,
 					Link:        link(cr.RepoID, cr.Revision, ""),
-					Files:       cr.FileCount,
+					Files:       rowFiles,
 					CachedFiles: rowCachedFiles,
 					Size:        sizeStr,
 					SizeTitle:   sizeTitle,

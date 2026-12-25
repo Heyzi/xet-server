@@ -609,7 +609,10 @@ func (s *HubStore) FileSize(ctx context.Context, hash merklehash.Hash) (int64, b
 func (s *HubStore) RevisionStats(ctx context.Context) ([]hubserver.CachedRevision, error) {
 	rows, err := s.db.pool.Query(ctx, `
 WITH totals AS (
- SELECT repo_type,repo_id,revision,count(*) AS paths,sum(size) AS bytes
+ SELECT repo_type,repo_id,revision,
+        count(*) AS paths,
+        count(*) FILTER (WHERE xet_hash IS NOT NULL) AS xet_paths,
+        sum(size) AS bytes
  FROM hub_files GROUP BY repo_type,repo_id,revision
 ), hits AS (
  SELECT repo_type,repo_id,revision,xet_hash,count(*) AS paths,max(size) AS bytes
@@ -620,7 +623,7 @@ WITH totals AS (
  SELECT repo_type,repo_id,revision,sum(paths) AS cached_paths,sum(bytes) AS cached_bytes
  FROM hits GROUP BY repo_type,repo_id,revision
 )
-SELECT r.repo_type,r.repo_id,r.revision,coalesce(paths,0),coalesce(bytes,0)::bigint,
+SELECT r.repo_type,r.repo_id,r.revision,coalesce(paths,0),coalesce(xet_paths,0),coalesce(bytes,0)::bigint,
        coalesce(cached_paths,0)::bigint,coalesce(cached_bytes,0)::bigint
 FROM hub_revisions r
 LEFT JOIN totals USING(repo_type,repo_id,revision)
@@ -633,7 +636,7 @@ ORDER BY r.repo_id,r.revision,r.repo_type`)
 	var out []hubserver.CachedRevision
 	for rows.Next() {
 		var r hubserver.CachedRevision
-		if err := rows.Scan(&r.RepoType, &r.RepoID, &r.Revision, &r.FileCount, &r.TotalSize, &r.CachedFiles, &r.CachedBytes); err != nil {
+		if err := rows.Scan(&r.RepoType, &r.RepoID, &r.Revision, &r.FileCount, &r.XetFileCount, &r.TotalSize, &r.CachedFiles, &r.CachedBytes); err != nil {
 			return nil, err
 		}
 		r.SizeKnown = r.TotalSize > 0

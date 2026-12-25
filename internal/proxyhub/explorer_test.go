@@ -149,12 +149,15 @@ func TestExplorerCatalogWithCASStats(t *testing.T) {
 	cachedHash[0] = 0x11
 	missingHash[0] = 0x22
 
-	// Repo with 2 cached references to the same xet_hash (deduped to 4 KiB) + 1 uncached file.
+	// Repo with 2 cached references to the same xet_hash (deduped to 4 KiB) + 1 uncached xet file + non-Xet static files.
 	s.Embedded.IngestFile("model", "org/cached", "main", "a.bin", "", 4096, cachedHash)
 	s.Embedded.IngestFile("model", "org/cached", "main", "b.bin", "", 4096, cachedHash)
 	s.Embedded.IngestFile("model", "org/cached", "main", "c.bin", "", 8192, missingHash)
+	s.Embedded.IngestFile("model", "org/cached", "main", "README.md", "", 512, merklehash.Hash{})
 	// Much larger metadata-only repo (0 cached in CAS).
 	s.Embedded.IngestFile("model", "org/meta-only", "main", "huge.bin", "", 1024*1024*1024, missingHash)
+	// Repo containing only non-Xet files renders "—" instead of "0/0".
+	s.Embedded.IngestFile("model", "org/static-only", "main", "config.json", "", 256, merklehash.Hash{})
 
 	s.CASStats = fakeCASStats{
 		present:  map[merklehash.Hash]bool{cachedHash: true},
@@ -176,7 +179,7 @@ func TestExplorerCatalogWithCASStats(t *testing.T) {
 	for _, want := range []string{
 		`class="card model-table has-status"`,
 		`--model-cols:minmax(0,1fr) 90px 108px 76px 90px`,
-		`Models cached</dt><dd class="stat-value">1 <span class="stat-total">of 2</span></dd>`,
+		`Models cached</dt><dd class="stat-value">1 <span class="stat-total">of 3</span></dd>`,
 		`Files cached</dt><dd class="stat-value">2 <span class="stat-total">of 4</span></dd>`,
 		`Stored locally</dt><dd class="stat-value">2 KiB</dd>`,
 		`<span aria-hidden="true">2/3</span><span class="sr-only">2 of 3 files cached</span>`,
@@ -186,7 +189,10 @@ func TestExplorerCatalogWithCASStats(t *testing.T) {
 		`class="status status-muted"`,
 		`>Not cached</span>`,
 		`<span aria-hidden="true">0/1</span><span class="sr-only">0 of 1 file cached</span>`,
+		`<span class="sr-only">No Xet files indexed</span>`,
 		`title="Not cached locally. Upstream index size: 1 GiB."`,
+		`title="Cached / indexed Xet files"`,
+		`File counts cover Xet files only`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Errorf("GET / missing %q in:\n%s", want, html)
